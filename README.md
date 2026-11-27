@@ -1,61 +1,78 @@
-# intel-overlord: VIctory on Intel Arc
+# ACCELATRON: VIctory for Intel Arc
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory) (through its AMD-tuned fork
-VIctory-Belobug-AMD), a compatibility layer that runs an Xbox Series title natively on
-Windows from files the user supplies, tuned here for **Intel Arc iGPU laptops that share
-the PC's memory**. GPL-3.0, like its parents. **This repository contains no game files,
-code or assets.** You need your own copy of the game; it is not affiliated with or endorsed
-by the game's developer or publisher.
+A fork of [VIctory](https://github.com/Marvisak/VIctory) (through VIctory-Belobug-AMD and its relatives), a
+compatibility layer that runs an Xbox Series title natively on Windows from files you supply, **tuned for Intel
+Arc iGPU laptops that share the PC's memory**. GPL-3.0, like its parents. **This repository contains no game
+files, code or assets.** You need your own copy of the game; this is not affiliated with or endorsed by the
+game's developer or publisher.
 
-## Where it stands on Intel Arc (2026-11-27)
+## Quick start (PowerShell, in this folder)
 
-Tested on one machine: Windows 11, Core Ultra X9 388H, 31 GB of RAM, Arc B390 (driver
-32.0.101.8724). Nothing here was measured on any other Intel part.
+```powershell
+# once (10 minutes the first time): builds victory.exe, then preloads and warms shaders, pipelines and archives
+.\scripts\accelatron-setup.ps1 -Exe 'C:\path\to\game_scarlett_master.exe'
+
+# every time: starts the game
+.\scripts\accelatron-play.ps1
+```
+
+You need Windows 11, [Rust](https://rustup.rs) with the MSVC Build Tools ("Desktop development with C++"),
+and about 5 GB of disk. Close big programs (browsers) before playing: on this kind of GPU the card's memory is
+the PC's free RAM. If the title waits on "ACCOUNT PICKER / PLAYER", press Enter (the keyboard is the pad:
+Enter = A, Esc = Menu, arrows, WASD and IJKL for the sticks). Reaching the world takes 1 to 4 minutes. Do not
+close the game window: closing it ends the run.
+
+What the setup does: `cargo build` (the `diag` profile, the one every measurement here was made with), then
+`scripts\preload-intel.ps1`: every shader of the game translated into the host's cache (about 2 minutes), the
+host pipelines of what earlier runs drew with compiled by the driver (about 1 minute for 2,500, including the
+compute twins of the mesh programs and the lighting passes), and the game's small archives read into the file
+cache. It skips what is up to date. It cannot preload textures: they are made on the card from the game's own
+memory while it runs; what helps them is free RAM and no draw waiting for a compile.
+
+## Where it stands (2026-11-27, one machine)
+
+Tested on: Windows 11, Core Ultra X9 388H, 31 GB RAM, Arc B390, driver 32.0.101.8724. Nothing here was measured
+on any other part.
 
 | | |
 |---|---|
-| Stays up | **yes, with mesh draws skipped (the default on Intel)**: 300 s in the world with no GPU hang, three memory profiles 220 s each |
-| Speed in the world | about 125 to 136 ms a frame at the median (7 to 8 fps), 17 GB private, 1 to 2 GB of RAM left free at the end |
-| Textures | stream within a budget taken from the PC's free RAM (the card's memory is the PC's memory); no hard cap, no waits on remaps |
-| Shaders | the offline survey translates all 26,084 programs of the title; the driver built the pipelines the runs asked for, except 28 compute programs that need waves of 64, which this GPU (waves of 16 to 32) refuses |
-| **Missing: the world's meshes** | the title's mesh draws stop this GPU (26 of 27 runs that issued them hung it, 56 to 147 s in, whichever shaders were drawn); the host skips them, so geometry drawn that way is not on screen: in one captured world frame 898 mesh draws were dropped against 34 vertex draws. The cause is not found. The textures that are drawn (loading art, title cards) are sharp; the scene itself has little left to texture |
-| **Missing: some lighting and effects** | the 28 refused compute programs are GPU particles, decal trails, triangle-clip effects, volumetric water transmission, hair shadows and the `alphaResolve` mip prefilter; they are dropped every frame |
+| **The world's meshes** | **On screen.** The driver's mesh pipeline stops this GPU (26 of 27 runs that issued mesh draws hung it within 56 to 147 s of the world). The title's mesh programs now run as **compute twins** drawn by a vertex shader (`VICTORY_MESH_TWIN`, the default on Intel; `=0` turns it off): 4 of 4 runs lived their whole 140 to 300 s of world with no device removal. Captured frames show streets, interiors, beaches, characters, cars |
+| Speed | 3 to 5 fps in the world (median 200 to 330 ms a frame). The frame is CPU-bound: the card is about a quarter busy. This is the main thing still to fix |
+| Textures | sharp where drawn. They wait for RAM: free RAM falls to 0.3 to 1.5 GB in the world and thousands of slots wait for room (shown 27 to 57 s late on average) |
+| Lighting | no ray tracing yet. The title's screen-probe light shows stale blocks and dark stipple on some surfaces. `VICTORY_AMBIENT=1` (a stand-in estimated from the frame) is opt-in: no clear gain in the shots compared |
+| Shaders | all 26,084 programs translate; 28 compute programs that need waves of 64 are refused by this GPU (about 2 dispatches a frame: some particles, decal trails, volumetric water, hair shadows) |
+| Preload | `scripts\preload-intel.ps1`: 134 s for the shaders and 47 s for 2,526 pipelines the first time, about 5 s after |
+| Intel XeSS | **not integrated yet.** `crates/victory-gpu/tests/xess_probe.rs` shows this GPU and driver create XeSS super resolution 2.0.2, frame generation 1.3.1 and low latency 1.3.2 contexts (all results 0, the driver reported optimal). The plan is below |
+| Ray tracing | not working. The host has the console's structure builder and a software ray walker, off by default (`VICTORY_BVH_BUILDER=1`); the sweep has `bvh` experiments that have not been run yet |
 
-So: stable, but not a complete picture. Getting the meshes back is the open problem
-(`docs/intel-arc.md` has 40 runs of experiments, what was ruled out, and the next steps);
-making the 28 compute programs run in waves of 32 is translator work still to do.
+### Where things go next
 
-### Run it
+1. **Speed first.** Frame generation multiplies the frames shown, not the frames computed: from 4 fps it would give
+   about 16 fps with the input delay of 4. The CPU cost of a frame (the title's own work, the host's copies and
+   waits) has to come down before frame generation makes the game playable.
+2. **XeSS super resolution** in place of the title's FSR: the host already answers the title's FidelityFX calls
+   (`crates/victory-hle/src/modules/fidelityfx.rs`, which sees colour, depth, motion vectors and jitter), so XeSS
+   plugs in there (a setting would name the SDK's folder: the SDK is Intel's download and is not in this repository).
+3. **XeSS frame generation** through its proxy swap chain, fed by the same inputs (it also needs view and
+   projection matrices, which the title's upscaler call does not carry: the projection can be rebuilt from its
+   field of view, the view matrix is the open question), with XeLL for latency.
+4. **Ray tracing** through the structure builder, then the stand-in goes away.
 
-```powershell
-cargo build --profile diag -p victory --features diagnostics
-.\scripts\preload-intel.ps1 -Exe 'C:\path\to\game_scarlett_master.exe'    # once; minutes the first time
-.\scripts\play-intel-lowmem.ps1 -Exe 'C:\path\to\game_scarlett_master.exe'
-```
+`docs/intel-arc.md` has the experiments behind every line above, including what was ruled out.
 
-`preload-intel.ps1` does ahead of time what the game otherwise does in its first minutes: it translates every
-shader of the game into the host's cache, has the driver compile the pipelines earlier runs drew with (on
-Intel that includes the mesh programs' compute twins and the pipelines that draw them, and the lighting
-passes), and reads the game's small archives into the PC's file cache. It skips what is up to date (a stamp
-per build, driver and game version), so after the first time it takes seconds. `play-intel-lowmem.ps1 -Preload`
-runs it first. It cannot preload textures: they are made on the card from the game's own memory while it
-runs; what helps them is free RAM and no draw waiting for a compile.
+## Launchers and tools
 
-The launcher prints its settings, writes a log and a memory timeline to `logs\`, and
-refuses to start under a free-RAM floor (`-MinFreeGB`). Profiles (`-Profile`, world
-frames, 220 s each, one run each, so read the numbers loosely):
+| Script | What |
+|---|---|
+| `scripts\accelatron-setup.ps1` | build + preload, once |
+| `scripts\accelatron-play.ps1` | start the game (profiles `-Profile Lean/Balanced/Fast`, `-Ambient`, `-NoTwin`, `-Capture`) |
+| `scripts\preload-intel.ps1` | the preload by itself |
+| `scripts\play-intel-lowmem.ps1` | the Intel launcher the above call (log and memory timeline to `logs\`) |
+| `scripts\intel-sweep.ps1` | unattended experiments with a table of what survived, textures waiting, free RAM, with `-WorldSeconds` and `-Capture` |
+| `scripts\intel-mesh-bisect.ps1`, `intel-fuzz.ps1`, `mesh-census.py` | the tools of the mesh-hang investigation |
 
-| Profile | Card buffers | Median frame | RAM left at the end |
-|---|---|---|---|
-| Lean | 128 MB | 545 ms | 1.8 GB |
-| **Balanced** (default) | 512 MB | 136 ms | 2.1 GB |
-| Fast | 1024 MB | 125 ms | 1.0 GB |
-
-`-Capture` saves the presented frames as PNG files in `logs\frames-<time>\`, to see what is on screen.
-If the title stays on "ACCOUNT PICKER / PLAYER", press Enter (the keyboard is the stand-in pad).
-`-MeshTest off` draws the meshes anyway (the game then hangs the GPU within a minute or two).
-`scripts\intel-sweep.ps1` runs the experiments one after another unattended and says which
-settings survive; `scripts\intel-mesh-bisect.ps1` halves the mesh shaders by hash.
+Credits: VIctory by Marvisak and its forks (VIctory-Belobug-AMD, fxceless/victory-fork, VIctory-NVIDIA and others:
+commits keep their authors), Intel's XeSS SDK (not included).
 
 ---
 

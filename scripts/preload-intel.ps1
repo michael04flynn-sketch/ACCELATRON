@@ -74,6 +74,8 @@ foreach ($entry in @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin
 if (-not $LogDir) { $LogDir = Join-Path $repo 'logs' }
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $logPath = Join-Path $LogDir ("preload-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+# (the newest 10 preload logs are kept)
+Get-ChildItem $LogDir -Filter 'preload-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 9 | Remove-Item -ErrorAction SilentlyContinue
 $writer = New-Object System.IO.StreamWriter($logPath, $false, (New-Object System.Text.UTF8Encoding($false)))
 $writer.AutoFlush = $true
 function Say([string]$text) { Write-Host $text; $writer.WriteLine($text) }

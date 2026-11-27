@@ -79,6 +79,13 @@ $experiments = [ordered]@{
     'twin-amb'     = @{ MeshTest = 'skip'; More = @{ VICTORY_MESH_TWIN = 'all'; VICTORY_MESH_TWIN_DRAW = '1'; VICTORY_AMBIENT = '1' } }
     'twin-amb08'   = @{ MeshTest = 'skip'; More = @{ VICTORY_MESH_TWIN = 'all'; VICTORY_MESH_TWIN_DRAW = '1'; VICTORY_AMBIENT = '0.8' } }
     'twin-amb-air' = @{ MeshTest = 'skip'; More = @{ VICTORY_MESH_TWIN = 'all'; VICTORY_MESH_TWIN_DRAW = '1'; VICTORY_AMBIENT = '1'; VICTORY_AMBIENT_AIR = '2' } }
+    # Ray tracing: the console's structure builder run on the host (off unless VICTORY_BVH_BUILDER=1: it needs
+    # every one of its programs to have a host pipeline, and its stages run all or none), with the compute twin
+    # drawing the meshes. The log says 'the ray-tracing structure builder runs' or 'stays off ... missing=N'.
+    # With it running the indirect-light stand-in switches itself off. _quarantine: what its stages store is
+    # kept in the host's copies and not written into title memory (the first thing to try after a crash).
+    'bvh'            = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1' } }
+    'bvh-quarantine' = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1'; VICTORY_BVH_QUARANTINE = '1' } }
     # nothing is ever let go (host copies of title buffers and textures stay): if the hang goes, a view in
     # the heap that a shader picks by an index reads memory the host had given back
     'no-sweep'     = @{ More = @{ VICTORY_SWEEP = '0'; VICTORY_TEXTURE_SWEEP = '0' } }

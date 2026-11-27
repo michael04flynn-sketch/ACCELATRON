@@ -643,6 +643,54 @@ before the lane-0 branch. **In the game it changed nothing**: three runs with it
 72 s (table above). It stays off; it is kept as an experiment, and the offline check above shows the hoist is well
 formed.
 
+## The compute twin is the default; XeSS probe; lighting look (2026-11-27 evening)
+
+**The meshes are on screen.** With `VICTORY_MESH_TWIN=all` and `VICTORY_MESH_TWIN_DRAW=1` (the default on an
+Intel adapter since this section's commit; `VICTORY_MESH_TWIN=0` turns it off) the title's mesh programs run as
+compute programs that write their vertices and indices into an arena, and a vertex shader draws them with the
+title's own pixel shader and state (the design and its offline numbers are in the compute-twin study above).
+
+| Run (log, `logs\`) | Setting | World | Result |
+|---|---|---|---|
+| 164223 | twin-draw | 140 s | survived, no device removal |
+| 165018 | twin-draw | 300 s | survived |
+| 165644 | twin-draw | 300 s | survived |
+| 171401 | twin-draw + `VICTORY_AMBIENT=1` | 300 s | survived |
+| 171119, 172320, 163337 | default, twin-amb-air, default | 18 to 138 s | ended by `window closed` in the log (the game window was closed): not a crash, not counted |
+
+Before: 26 of 27 runs that issued mesh draws through the driver's mesh pipeline hung the card 56 to 147 s into the
+world. Four of four twin runs lived their whole window. That is a small sample on one machine and one driver
+(32.0.101.8724): it says the twin avoids the hang there, not that it never hangs.
+
+What the captured frames show (`-Capture`; the title's opening credits sequence, the same shots in the same order
+in every run): night streets with a lit building, a car and palm trees; interiors with two characters on a couch
+and a warm lamp; a sunset beach with wet-sand reflections; a pool scene; a concert crowd under purple light. Characters
+have faces, clothes and textures. What is wrong in them: dark stippled patches on skin and clothes and blocky tiles
+of colour on dark ground (both also in the ambient run, so not fixed by the stand-in), and in the pool shot grey-purple
+untextured figures, a washed-out blue ground and a smeared green foliage patch (seen once, in one run; the ambient
+run's timeline did not reach the same shot, so it is not known whether the stand-in changes it).
+
+**Comparing runs by frame number or by seconds does not line the shots up**: the opening sequence advances by frames
+as well as by time, so a slower run is at an earlier shot. Compare by the content of the shot (contact sheets of
+20 frames per run), and treat a single pair as an impression.
+
+**Intel's XeSS libraries on this GPU** (`crates/victory-gpu/tests/xess_probe.rs`, `XESS_DIR=<the SDK's bin folder>
+cargo test -p victory-gpu --test xess_probe -- --ignored --nocapture`; SDK 3.0.2 from github.com/intel/xess, DLLs
+signed by Intel Corporation, not in this repository): on the Arc B390 with driver 32.0.101.8724 super resolution
+2.0.2 makes a context (result 0) and `xessIsOptimalDriver` says 0 (the driver is the one it wants); low latency
+1.3.2 makes a context; frame generation 1.3.1 makes its context (result 0: not the "old driver" warning 2) and
+accepts XeLL as its latency reduction. So no driver update is needed for XeSS to start here. Nothing is drawn by
+it yet. How it would connect: super resolution at the host's FidelityFX hook (`fidelityfx.rs` already sees the
+title's upscale dispatch with colour, depth, motion vectors, jitter and the camera's field of view, near and far);
+frame generation through its proxy `IDXGISwapChain4` (it needs motion vectors, depth, jitter and the view and
+projection matrices per frame: the projection can be rebuilt from the field of view and the aspect, the view
+matrix is not in the dispatch). **A frame is CPU-bound at 200 to 330 ms with the card about a quarter busy, so
+frame generation would show more frames of the same 3 to 5 a second, with the delay of the base rate: speed comes
+first.**
+
+**What is not done**: the ray-tracing structure builder (the `bvh` and `bvh-quarantine` sweep experiments exist and
+have not been run), XeSS in the host, the CPU-side speed work.
+
 ## Not known yet
 
 - **What the card stops on.** Not the output counts (3 of 3 runs, unperturbed) and not one program. Probably not the mesh
