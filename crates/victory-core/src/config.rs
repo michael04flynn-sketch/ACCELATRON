@@ -17,6 +17,9 @@ pub struct Config {
     pub game_dir: Option<PathBuf>,
     /// Folder containing the PC FidelityFX upscaler for the optional FSR profile.
     pub fidelityfx_dir: Option<PathBuf>,
+    /// Folder containing Intel's XeSS library (`libxess.dll` of the XeSS SDK): the upscaler for the title's
+    /// FidelityFX calls, instead of its own. Intel's download; not in this repository.
+    pub xess_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep (persistent local storage). Never
@@ -40,6 +43,7 @@ struct FileConfig {
 struct FilePaths {
     game_dir: Option<PathBuf>,
     fidelityfx_dir: Option<PathBuf>,
+    xess_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
@@ -97,6 +101,7 @@ impl Config {
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            xess_dir: env_path("VICTORY_XESS_DIR").or(file.xess_dir),
             cache_dir,
             data_dir,
             test_titles,

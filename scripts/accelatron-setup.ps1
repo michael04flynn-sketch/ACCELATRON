@@ -11,6 +11,9 @@
 #   -SkipBuild            do not run cargo (victory.exe is already built)
 #   -SkipPreload          build only
 #   -Force                redo the preload even if it says it is up to date
+#   -XessDir <folder>     the bin folder of Intel's XeSS SDK (libxess.dll): the game's upscaler becomes Intel XeSS.
+#                         Download XeSS_SDK_*.zip yourself from https://github.com/intel/xess/releases and extract it;
+#                         the DLL must carry Intel's valid signature (checked here). Nothing of it is in this repository.
 #
 # Needs: Windows 11, the Rust toolchain from https://rustup.rs (the pinned version installs itself on the first
 # cargo call) with the "Desktop development with C++" Build Tools (MSVC linker), Git, and your own copy of the
@@ -22,7 +25,8 @@ param(
     [int]$Jobs = 6,
     [switch]$SkipBuild,
     [switch]$SkipPreload,
-    [switch]$Force
+    [switch]$Force,
+    [string]$XessDir
 )
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -72,10 +76,20 @@ else {
     if ($LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish (see above). The game still runs; it will do the rest itself, slower. Run this again to go on.' -ForegroundColor Yellow }
 }
 
+$xess = $null
+if ($XessDir) {
+    $dll = Join-Path $XessDir 'libxess.dll'
+    if (-not (Test-Path $dll)) { Fail "No libxess.dll in $XessDir (pass the SDK's bin folder)." }
+    $sig = Get-AuthenticodeSignature $dll
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Intel') { Fail "libxess.dll is not validly signed by Intel ($($sig.Status)); not using it." }
+    $xess = (Resolve-Path $XessDir).Path
+    Write-Host "XeSS      $xess (signed by Intel)"
+}
+
 Step '4/4  remembering the game'
 $cfgDir = Join-Path $env:LOCALAPPDATA 'victory'
 New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-[ordered]@{ exe = $Exe; build = $Build; setup = (Get-Date -Format o) } | ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'accelatron.json') -Encoding UTF8
+[ordered]@{ exe = $Exe; build = $Build; xess = $xess; setup = (Get-Date -Format o) } | ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'accelatron.json') -Encoding UTF8
 Write-Host "saved to $cfgDir\accelatron.json"
 
 Write-Host ''

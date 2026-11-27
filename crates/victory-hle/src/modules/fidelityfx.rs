@@ -230,6 +230,18 @@ macro_rules! once {
     }};
 }
 
+mod xess;
+
+/// Select Intel XeSS as the provider (`VICTORY_XESS_DIR`: the folder of the SDK's `libxess.dll`) before the
+/// title's import registry is initialized.
+pub fn use_xess_dir(dir: &Path) -> Result<(), String> {
+    let host = xess::load(dir)?;
+    HOST.set(host)
+        .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    tracing::info!(folder = %dir.display(), "FidelityFX: selected Intel XeSS as the upscaler");
+    Ok(())
+}
+
 /// Select the PC provider before the title's import registry is initialized.
 pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;

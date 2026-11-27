@@ -14,6 +14,8 @@
 #   -Profile         Lean (least RAM, slowest), Balanced (default), Fast (most RAM)
 #   -Ambient <x>     the light stand-in's share of its estimate: 1, 0.8; 'off' (default) is the title's own light
 #   -NoTwin          do not draw the meshes at all (the old, stable-but-empty mode)
+#   -NoXess          the title's own upscaler even if setup was given -XessDir (Intel XeSS)
+#   -NoRayTracing    do not run the console's ray-tracing structure builder (VICTORY_BVH_BUILDER=0)
 #   -NoPreload       do not check the preload
 #   -Capture         also save frames of the run as PNG files in logs\frames-<time>\
 #   -MinFreeGB <n>   free RAM under which the game is not started (default 16)
@@ -26,6 +28,8 @@ param(
     [ValidateSet('Lean', 'Balanced', 'Fast')][string]$Profile = 'Balanced',
     [string]$Ambient = 'off',
     [switch]$NoTwin,
+    [switch]$NoXess,
+    [switch]$NoRayTracing,
     [switch]$NoPreload,
     [switch]$Capture,
     [double]$MinFreeGB = 16,
@@ -54,6 +58,10 @@ if (-not $NoPreload) {
 $settings = @{}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 if ($NoTwin) { $settings['VICTORY_MESH_TWIN'] = '0' }
+if ($NoRayTracing) { $settings['VICTORY_BVH_BUILDER'] = '0' }
+if ($cfg -and $cfg.xess -and -not $NoXess -and -not $settings.ContainsKey('VICTORY_XESS_DIR')) {
+    if (Test-Path (Join-Path $cfg.xess 'libxess.dll')) { $settings['VICTORY_XESS_DIR'] = $cfg.xess } else { Write-Host "XeSS folder $($cfg.xess) is gone; using the title's own upscaler." -ForegroundColor Yellow }
+}
 if ($Ambient -and $Ambient -ne 'off' -and -not $settings.ContainsKey('VICTORY_AMBIENT')) { $settings['VICTORY_AMBIENT'] = $Ambient }
 
 $arguments = @{ Exe = $Exe; Build = $Build; Profile = $Profile; MinFreeGB = $MinFreeGB; More = $settings }

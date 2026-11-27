@@ -436,12 +436,43 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the structure builder may run: `VICTORY_BVH_BUILDER=1` yes, any other value no; unset, yes on an
+/// Intel adapter (an Arc B390 ran all 53 of its programs and the title's frames lost the stale-light noise the
+/// missing rays leave, `docs/intel-arc.md`) and no elsewhere, until a run has shown it there.
+#[cfg(any(windows, test))]
+fn builder_allowed(value: Option<&str>, intel: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v) => v == "1",
+        None => intel,
+    }
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !*ALLOWED.get_or_init(|| {
+        let value = std::env::var("VICTORY_BVH_BUILDER").ok();
+        builder_allowed(value.as_deref(), crate::host::intel())
+    }) {
+        return false;
+    }
+    // Free RAM under the floor: the builder rests (its stages all or none, as when one cannot be bound). A run
+    // of 300 s of world with it on ran the PC out of memory 296 s in (`0x8007000E` in a state prelude, the frame
+    // 1.6 s, the process gone); free RAM had been 0.0 to 1 GB for minutes. `VICTORY_BVH_MIN_FREE_MB` sets the
+    // floor (default 1,536; 0: none).
+    static MIN_FREE: OnceLock<u64> = OnceLock::new();
+    let floor = *MIN_FREE.get_or_init(|| {
+        std::env::var("VICTORY_BVH_MIN_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1536) << 20
+    });
+    if floor > 0 && let Some(free) = crate::host::available_physical_ram() && free < floor {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        if now >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
+            SAID.store(now + 10_000, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(free_mb = free >> 20, floor_mb = floor >> 20, "the ray-tracing structure builder rests: the PC is short of free RAM");
+        }
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1024,6 +1055,21 @@ mod tests {
                 (g.targets.NumRenderTargets, g.targets.RTFormats[0].0),
                 (1, 28)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod builder_default_tests {
+    use super::builder_allowed;
+
+    #[test]
+    fn the_structure_builder_runs_by_default_on_intel_only() {
+        assert!(builder_allowed(None, true));
+        assert!(!builder_allowed(None, false));
+        assert!(builder_allowed(Some("1"), false));
+        for off in ["0", "off", ""] {
+            assert!(!builder_allowed(Some(off), true), "{off:?}");
         }
     }
 }

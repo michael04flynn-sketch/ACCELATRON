@@ -84,6 +84,16 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // Intel XeSS as the upscaler of the title's FidelityFX calls, when its folder is named
+        // (`VICTORY_XESS_DIR`) and `VICTORY_UPSCALER` is not `fsr` (the title's own). Before the title's
+        // import registry is built.
+        let own = std::env::var("VICTORY_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fsr"));
+        if let (Some(dir), false) = (cfg.xess_dir.as_deref(), own) {
+            match victory_hle::modules::fidelityfx::use_xess_dir(dir) {
+                Ok(()) => println!("upscaler       Intel XeSS ({})", dir.display()),
+                Err(why) => println!("upscaler       the title's own (XeSS not used: {why})"),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

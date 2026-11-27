@@ -84,6 +84,12 @@ $experiments = [ordered]@{
     # drawing the meshes. The log says 'the ray-tracing structure builder runs' or 'stays off ... missing=N'.
     # With it running the indirect-light stand-in switches itself off. _quarantine: what its stages store is
     # kept in the host's copies and not written into title memory (the first thing to try after a crash).
+    # Where the process's time goes (victory-loader profile.rs): the stacks of its busiest threads sampled every
+    # 10 ms between second 300 and 360 of the run (the world starts 50 to 280 s in: run with -Seconds 380),
+    # counted into logs\profile-world.txt ({logs} stands for the logs folder).
+    'profile'        = @{ MeshTest = ''; More = @{ VICTORY_PROFILE = '300,360,10,{logs}\profile-world.txt' } }
+    # Intel XeSS super resolution as the upscaler of the title's FidelityFX calls (set XESS_DIR to the SDK's bin folder)
+    'xess'           = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}' } }
     'bvh'            = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1' } }
     'bvh-quarantine' = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1'; VICTORY_BVH_QUARANTINE = '1' } }
     # nothing is ever let go (host copies of title buffers and textures stay): if the hang goes, a view in
@@ -186,6 +192,7 @@ function Get-Outcome([string]$path) {
     elseif ($text -match '0x8007000E') { $how = 'out of memory (0x8007000E)' }
     elseif ($text -match '0x887A0005') { $how = 'device removed (0x887A0005)' }
     elseif ($text -match 'panicked at') { $how = 'panic' }
+    elseif ($text -match 'window closed: suspending the title') { $how = 'window closed (by the user)' }
     $frames = [regex]::Matches($text, 'frame=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value }
     $last = if ($frames) { ($frames | Measure-Object -Maximum).Maximum } else { 0 }
     $secs = $null
@@ -301,6 +308,7 @@ foreach ($item in $plan) {
         New-Item -ItemType Directory -Force -Path $more['VICTORY_CAPTURE'] | Out-Null
         $splat['More'] = $more
     }
+    if ($splat['More']) { $m2 = @{}; foreach ($k in $splat['More'].Keys) { $m2[$k] = ([string]$splat['More'][$k]).Replace('{logs}', $logs).Replace('{xess}', [string]$env:XESS_DIR) }; $splat['More'] = $m2 }
     $started = Get-Date
     $job = Start-Job -ScriptBlock { param($launcher, $splat) & $launcher @splat } -ArgumentList $Launcher, $splat
     $cap = $started.AddSeconds($Seconds)
@@ -336,7 +344,10 @@ foreach ($item in $plan) {
         break
     }
     $o = Get-Outcome $log.FullName
-    $result = if ($closed -and -not $o.World) { 'no world' } elseif ($closed) { 'survived' } else { $o.How }
+    # (A run the sweep closed counts as survived only if its log has no device removal, out of memory or panic:
+    # a run that died a few seconds before the sweep closed it used to be reported as survived.)
+    $failed = $o.How -match 'hung|out of memory|device removed|panic'
+    $result = if ($closed -and -not $o.World) { 'no world' } elseif ($closed -and $failed) { $o.How } elseif ($closed) { 'survived' } else { $o.How }
     $secs = if ($closed) { [int]((Get-Date) - $started).TotalSeconds } else { $o.Seconds }
     Write-Host ("  {0}, {1} s, last frame {2}" -f $result, $secs, $o.LastFrame)
     $st = Get-RunStats $log.FullName
