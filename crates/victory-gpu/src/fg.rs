@@ -36,6 +36,13 @@ const ONLY_NOW: u32 = 1;
 const FLAG_INVERTED_DEPTH: u32 = 1 << 0;
 const FLAG_JITTERED_MV: u32 = 1 << 4;
 const UI_MODE_NONE: u32 = 1;
+// XeLL markers (xell.h): all six are required, with the frame id the present carries.
+const SIMULATION_START: u32 = 0;
+const SIMULATION_END: u32 = 1;
+const RENDER_SUBMIT_START: u32 = 2;
+const RENDER_SUBMIT_END: u32 = 3;
+const PRESENT_START: u32 = 4;
+const PRESENT_END: u32 = 5;
 
 #[repr(C)]
 struct InitParams {
@@ -76,6 +83,19 @@ pub struct Constants {
     pub frame_render_time: f32,
 }
 
+/// `xell_sleep_params_t`: the minimum interval and a bit field whose first bit is low-latency mode.
+#[repr(C)]
+struct SleepParams {
+    minimum_interval_us: u32,
+    flags: u32,
+}
+
+/// The low latency library's context and its two calls per frame.
+struct Xell {
+    context: *mut c_void,
+    add_marker: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct PresentStatus {
@@ -112,6 +132,7 @@ struct Api {
 struct Fg {
     api: Api,
     handle: Handle,
+    xell: Option<Xell>,
     /// The id the next present carries (tags for it use the same).
     next_id: AtomicU32,
     /// Presents whose status was logged.
@@ -211,15 +232,22 @@ pub(crate) fn proxy(
             tracing::warn!(code, "frame generation: XeSS-FG could not make a context; the plain swap chain is used");
             return None;
         }
-        // XeLL, which XeSS-FG wants for the latency it adds (its context only: the title's frames are not
-        // marked, so it reduces nothing yet).
+        // XeLL, which XeSS-FG requires: its context with low-latency mode ON (without it the swap chain
+        // refuses to enable frame generation: result -15), then given to XeSS-FG. The frames are marked at
+        // the present only (`before_present`, `after_present`): the title's own frame is not delimited, so
+        // XeLL sleeps nothing and reduces nothing yet.
+        let mut xell_state = None;
         if let (Some(xell), Some(latency)) = (xell, latency)
             && let Some(create_xell) = load_function::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(xell, c"xellD3D12CreateContext")
+            && let Some(set_sleep) = load_function::<unsafe extern "C" fn(*mut c_void, *const SleepParams) -> i32>(xell, c"xellSetSleepMode")
+            && let Some(add_marker) = load_function::<unsafe extern "C" fn(*mut c_void, u32, u32) -> i32>(xell, c"xellAddMarkerData")
         {
             let mut context: *mut c_void = std::ptr::null_mut();
             if create_xell(device.as_raw(), &mut context) == 0 && !context.is_null() {
+                let mode = set_sleep(context, &SleepParams { minimum_interval_us: 0, flags: 1 });
                 let code = latency(handle, context);
-                tracing::info!(code, "frame generation: XeLL given to XeSS-FG");
+                tracing::info!(mode, code, "frame generation: XeLL in low-latency mode, given to XeSS-FG");
+                xell_state = Some(Xell { context, add_marker });
             }
         }
         let frames = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=3).contains(n)).unwrap_or(1);
@@ -262,7 +290,7 @@ pub(crate) fn proxy(
         let enabled = (api.set_enabled)(handle, 1);
         tracing::info!(enabled, frames, width = desc.Width, height = desc.Height, "frame generation: XeSS-FG's swap chain is in use");
         let swap_chain = proxy.cast::<IDXGISwapChain3>().ok()?;
-        let _ = FG.set(Fg { api, handle, next_id: AtomicU32::new(1), logged: AtomicU32::new(0) });
+        let _ = FG.set(Fg { api, handle, xell: xell_state, next_id: AtomicU32::new(1), logged: AtomicU32::new(0) });
         Some(swap_chain)
     }
 }
@@ -270,8 +298,15 @@ pub(crate) fn proxy(
 /// Before the host's `Present`: the id this present carries.
 pub(crate) fn before_present() {
     if let Some(fg) = FG.get() {
+        let id = fg.next_id.load(Ordering::Relaxed);
+        if let Some(x) = &fg.xell {
+            for marker in [SIMULATION_START, SIMULATION_END, RENDER_SUBMIT_START, RENDER_SUBMIT_END, PRESENT_START] {
+                // SAFETY: the live XeLL context.
+                unsafe { (x.add_marker)(x.context, id, marker) };
+            }
+        }
         // SAFETY: the handle of the live context.
-        unsafe { (fg.api.set_present_id)(fg.handle, fg.next_id.load(Ordering::Relaxed)) };
+        unsafe { (fg.api.set_present_id)(fg.handle, id) };
     }
 }
 
@@ -279,6 +314,10 @@ pub(crate) fn before_present() {
 pub(crate) fn after_present() {
     let Some(fg) = FG.get() else { return };
     let id = fg.next_id.fetch_add(1, Ordering::Relaxed);
+    if let Some(x) = &fg.xell {
+        // SAFETY: the live XeLL context.
+        unsafe { (x.add_marker)(x.context, id, PRESENT_END) };
+    }
     if id.is_power_of_two() && fg.logged.fetch_add(1, Ordering::Relaxed) < 14 {
         let mut s = PresentStatus::default();
         // SAFETY: the live context and our structure.

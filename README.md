@@ -12,6 +12,7 @@ game's developer or publisher.
 # once (10 minutes the first time): builds victory.exe, then preloads and warms shaders, pipelines and archives
 .\scripts\accelatron-setup.ps1 -Exe 'C:\path\to\game_scarlett_master.exe'
 
+# add -XessDir 'C:\path\to\XeSS_SDK\bin' (Intel's SDK, your own download) for XeSS super resolution and frame generation
 # every time: starts the game
 .\scripts\accelatron-play.ps1
 ```
@@ -42,8 +43,9 @@ on any other part.
 | Lighting | no ray tracing yet. The title's screen-probe light shows stale blocks and dark stipple on some surfaces. `VICTORY_AMBIENT=1` (a stand-in estimated from the frame) is opt-in: no clear gain in the shots compared |
 | Shaders | all 26,084 programs translate; 28 compute programs that need waves of 64 are refused by this GPU (about 2 dispatches a frame: some particles, decal trails, volumetric water, hair shadows) |
 | Preload | `scripts\preload-intel.ps1`: 134 s for the shaders and 47 s for 2,526 pipelines the first time, about 5 s after |
-| Intel XeSS | **not integrated yet.** `crates/victory-gpu/tests/xess_probe.rs` shows this GPU and driver create XeSS super resolution 2.0.2, frame generation 1.3.1 and low latency 1.3.2 contexts (all results 0, the driver reported optimal). The plan is below |
-| Ray tracing | not working. The host has the console's structure builder and a software ray walker, off by default (`VICTORY_BVH_BUILDER=1`); the sweep has `bvh` experiments that have not been run yet |
+| Intel XeSS super resolution | **Works in the game** (`VICTORY_XESS_DIR`, or `-XessDir` in the setup): the host answers the title's FidelityFX calls with XeSS 2.0.2 on the Arc B390 (1280x720 to 1920x1080, quality mode); frames show clean ground, legible signs, proper lens flares. Intel's SDK is its own download (not in this repository) |
+| Intel XeSS frame generation | **Built, not yet interpolating.** The XeSS-FG proxy swap chain is made and presents (`VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_FRAMES`), fed the title's depth, motion vectors and camera from the upscaler call; the first run showed it refused to enable (result -15: XeLL low-latency mode was off). That is fixed in the next build and not yet tested in the game. At 3 to 5 computed frames a second it shows more frames, with the delay of the computed rate |
+| Ray tracing | **On by default on Intel** (`VICTORY_BVH_BUILDER=0` or `-NoRayTracing` turn it off): the console's structure builder runs on this GPU (all 53 of its programs have host pipelines) and the speckle noise the missing rays leave on dark ground is gone in the matching shots. It rests while free RAM is under 1.5 GB (`VICTORY_BVH_MIN_FREE_MB`): of two 300 s runs one ran the PC out of memory 296 s in, which is why. Memory is the limit |
 
 ### Where things go next
 
