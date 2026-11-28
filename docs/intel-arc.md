@@ -1253,6 +1253,33 @@ shadows`: 60,149 reads in one of their runs, `descriptor/viewmap.rs`, `VICTORY_V
 with an access violation in its own code (0xC0000005) 98 s in, before the world's frames, and no picture came of it. It is
 not in this branch.
 
+## Why faces are black: slots past the capped view heap (2026-11-28, night)
+
+**Cause confirmed by a run.** The host's shader-visible view heap is capped at 1,000,000 views on this GPU. The title's
+heap has 1,245,184 slots, and 262,144 of the host's are the dynamic slots (tables made afresh for a draw), so only title
+slots 0 to 738,304 have a host slot in place. A shader that picks a view by an index it computes (people's textures, as
+VIctory-NV's notes say: "people, cables, shadows") reads the null slot past that: black skin with lit eyes and hair.
+
+The test: `VICTORY_DYNAMIC_CAPPED=65536` (an experiment knob, no longer in the code) kept 934,000 title slots in place. In
+the same opening scene where the launcher's default shows a black face, that run showed a face with its skin texture, lit
+and detailed (a few blocks of it still missing). But the dynamic slots are needed: tables refused for want of them (each a
+dropped draw) were 0 of 12,016 a frame at 262,144 slots, 2,291 of 11,298 (20 %) at 65,536 and 5,806 of 10,493 (55 %) at 32,768.
+So the slot count cannot simply be cut; the fix has to be a map of title slots to host slots.
+
+**VIctory-NV's view map (`VICTORY_VIEW_MAP`) does not work here yet.** It was ported by hand onto this tree (about 2,000
+lines: `descriptor/viewmap.rs`, the heap and draw code, the shader lowering that reads picked slots through the map); it compiled
+and its own tests passed (425 `victory-gpu`, 305 `victory-shader`). Run with `VICTORY_VIEW_MAP=1` and `=200000`:
+the title ended with an access violation in its own code (0xC0000005) 84 to 108 s in, before the world's frames, both times, as
+it had on the merged `merge-nv` build earlier (that crash at +0x23cf683, these at +0x23cf683 and +0x4e9b54a: no one place).
+The pool of 64 pages was used up at once (62 pages given to draws, none to textures, 132 to 180 pages refused). **And with
+the map off the port made the default slower**: median frame 605 and 627 ms in two runs against 172 ms before it, so it was
+taken out again and is not in the repository. VIctory-NV's own version is on the branch `merge-nv`.
+
+Next, in this order: find what the title's crash reads or writes (the title's descriptor memory and the host's `map`
+page table are the places the port touches), take the pool size from the pages the title really picks in (the log's
+`insight textures: viewmap` line says), and measure the per-frame cost of the picked-slot clamp in the translated shaders
+(`view_pick_limit`) before anything is made a default.
+
 ## Not known yet
 
 - **What the card stops on.** Not the output counts (3 of 3 runs, unperturbed) and not one program. Probably not the mesh
