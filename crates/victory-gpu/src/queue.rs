@@ -981,6 +981,8 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
+    crate::frame::note_draws(crate::draw::drawn());
+    #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
         let base_res = if planes > 0

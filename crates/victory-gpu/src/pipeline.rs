@@ -474,10 +474,10 @@ pub(crate) fn builder_runs() -> bool {
     // Free RAM under the floor: the builder rests (its stages all or none, as when one cannot be bound). A run
     // of 300 s of world with it on ran the PC out of memory 296 s in (`0x8007000E` in a state prelude, the frame
     // 1.6 s, the process gone); free RAM had been 0.0 to 1 GB for minutes. `VICTORY_BVH_MIN_FREE_MB` sets the
-    // floor (default 1,536; 0: none).
+    // floor (default 1,024; 0: none).
     static MIN_FREE: OnceLock<u64> = OnceLock::new();
     let floor = *MIN_FREE.get_or_init(|| {
-        std::env::var("VICTORY_BVH_MIN_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1536) << 20
+        std::env::var("VICTORY_BVH_MIN_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
     });
     if floor > 0 && let Some(free) = crate::host::available_physical_ram() && free < floor {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

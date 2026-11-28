@@ -119,9 +119,10 @@ param(
 $profiles = @{
     Lean     = @{ CardBuffersMB = 128;  TextureCapMB = 2048; RoomPercent = 70; ReserveMB = 4096 }
     # (Balanced: 88 % of the card's budget for textures, up from 85: a little more room for them)
-    # (Balanced: RAM kept free 2,560 MB, down from 3,072: the texture pool's blocks are half the size now
+    # (Balanced: RAM kept free 1,536 MB, down from 3,072: with free RAM at 0.3 to 1.5 GB in the world a reserve of 2.5 GB left the
+    # texture budget equal to what was in use, so no texture was made but out of the pool's free space. The pool's blocks are half the size now
     # (VICTORY_POOL_BLOCK_MB, 32) and give memory back sooner, which is what the 512 MB goes to textures with)
-    Balanced = @{ CardBuffersMB = 512;  TextureCapMB = 0;    RoomPercent = 88; ReserveMB = 2560 }
+    Balanced = @{ CardBuffersMB = 512;  TextureCapMB = 0;    RoomPercent = 88; ReserveMB = 1536 }
     Fast     = @{ CardBuffersMB = 1024; TextureCapMB = 0;    RoomPercent = 92; ReserveMB = 2560 }
 }
 foreach ($name in 'CardBuffersMB', 'TextureCapMB', 'RoomPercent', 'ReserveMB') {
@@ -162,6 +163,9 @@ $lowMemory = @{
     # The pipelines the title creates are written down (cache folder, not the repository), which is what
     # scripts\preload-intel.ps1 compiles ahead of the next run.
     VICTORY_PIPELINE_BOOK             = '1'
+    # Tap A every 3 s in the front end (until the world): the "ACCOUNT PICKER / PLAYER" screen waits for it, and a run nobody
+    # presses it in stays there for ever (one of mine sat 12 minutes). Off with -More @{VICTORY_AUTO_ACCOUNT='0'}.
+    VICTORY_AUTO_ACCOUNT              = '1'
 }
 
 # -InPlace: title memory outside buffers is opened as a host heap and used where the title wrote
@@ -180,7 +184,11 @@ if ($MeshTest) {
 } else {
     # (The host's own default on an Intel adapter, said here because the picture shows it: the world's
     # meshes are missing. 26 of 27 runs that drew them stopped the card; 3 of 3 that did not, ran on.)
-    Write-Host 'Mesh draws are skipped on this Intel GPU (they stop it within a minute or two of the world: docs\intel-arc.md). -MeshTest off draws them anyway.'
+    if ($More['VICTORY_MESH_TWIN'] -eq '0' -or $More['VICTORY_MESH_TWIN'] -eq 'off') {
+        Write-Host 'Mesh draws are skipped (the twins are off): the world is mostly empty.'
+    } else {
+        Write-Host 'Mesh draws run as compute twins drawn by a vertex shader on this Intel GPU (the driver''s own mesh pipeline stops it: docs\intel-arc.md). -More @{VICTORY_MESH_TWIN=''0''} skips them instead.'
+    }
 }
 if (-not $NoLog) {
     # What the title reads from the game's files (the streaming log: file, offset, bytes of every request): the next

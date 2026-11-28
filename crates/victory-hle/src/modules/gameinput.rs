@@ -115,6 +115,24 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// `VICTORY_AUTO_ACCOUNT=1`: A is tapped for a tenth of a second every 3 s while the title is in its front end (from the
+/// 4th second until its world's first frame, at most 6 minutes in): the "ACCOUNT PICKER / PLAYER" screen waits for that
+/// button, and a run nobody presses it in stays there for ever. Not in the world (a tap there skips a scene).
+fn auto_press(elapsed_ms: u64, world: bool) -> bool {
+    !world && (4_000..360_000).contains(&elapsed_ms) && (elapsed_ms - 4_000) % 3_000 < 120
+}
+
+/// Whether A is tapped by [`auto_press`] now.
+fn auto_account() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_AUTO_ACCOUNT").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
+    let started = START.get_or_init(Instant::now);
+    auto_press(started.elapsed().as_millis() as u64, victory_gpu::frame::world_started())
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -485,7 +503,10 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let mut pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            if auto_account() {
+                pad.buttons |= A;
+            }
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +515,13 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| {
+            let mut pad = fallback(&keys);
+            if auto_account() {
+                pad.buttons |= A;
+            }
+            Value::Pad(pad)
+        });
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1295,6 +1322,17 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    #[test]
+    fn a_is_tapped_in_the_front_end_only() {
+        assert!(!auto_press(1_000, false), "too early");
+        assert!(auto_press(4_000, false), "the first tap");
+        assert!(auto_press(4_100, false));
+        assert!(!auto_press(4_200, false), "released");
+        assert!(auto_press(7_050, false), "the next tap, 3 s on");
+        assert!(!auto_press(7_500, true) && !auto_press(4_000, true), "never in the world");
+        assert!(!auto_press(400_000, false), "not after 6 minutes");
     }
 
     #[test]

@@ -113,6 +113,22 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+static WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the title has reached its world: a frame ran 500 draws or more (the front end's run about 11). Once true, it
+/// stays true.
+pub fn world_started() -> bool {
+    WORLD.load(Ordering::Relaxed)
+}
+
+/// At each present: the draws run on the host so far.
+pub(crate) fn note_draws(total: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if total.saturating_sub(LAST.swap(total, Ordering::Relaxed)) >= 500 {
+        WORLD.store(true, Ordering::Relaxed);
+    }
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {
