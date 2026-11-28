@@ -94,6 +94,9 @@ $experiments = [ordered]@{
     # (always, here) at 256 pixels; these set it outright, with XeSS (XESS_DIR) as the upscaler
     # XeSS super resolution without frame generation (the plain swap chain)
     'xess-nofg'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_FRAMEGEN = '0' } }
+    # Smaller windows of title memory on the PC's side (shadow.rs): root views read from their address to the end of
+    # their 4 MiB cell, so a window held what lies below the lowest address ever asked for too (1.9 GB of 2.6 GB in the world)
+    'xess-tails'     = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOW_KB = '1024' } }
     'xess-tex512'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '512' } }
     'xess-tex1024'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '1024' } }
     'bvh'            = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1' } }

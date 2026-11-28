@@ -17,7 +17,8 @@
 #   -NoXess          the title's own upscaler even if setup was given -XessDir (Intel XeSS)
 #   -RayTracing <l>  the console's ray-tracing structure builder: low (default: one frame in 4), medium (1 in 2), high
 #                    (every frame), off. It rests anyway while free RAM is under 1.5 GB.
-#   -FrameGen <f>    XeSS frame generation (needs -XessDir at setup): max (default: 3 interpolated frames, 4x), 2x, off
+#   -FrameGen <f>    XeSS frame generation (needs -XessDir at setup): 3x (default: 2 interpolated frames), max or 4x (3 interpolated
+#                    frames), 2x (1), off
 #   -NoPreload       do not check the preload
 #   -Capture         also save frames of the run as PNG files in logs\frames-<time>\
 #   -MinFreeGB <n>   free RAM under which the game is not started (default 16)
@@ -32,7 +33,7 @@ param(
     [switch]$NoTwin,
     [switch]$NoXess,
     [string]$RayTracing = 'low',
-    [string]$FrameGen = 'max',
+    [string]$FrameGen = '3x',
     [switch]$NoPreload,
     [switch]$Capture,
     [double]$MinFreeGB = 16,
@@ -65,7 +66,8 @@ if ($RayTracing -eq 'off') { $settings['VICTORY_BVH_BUILDER'] = '0' } elseif (-n
 switch ($FrameGen) {
     'off' { $settings['VICTORY_FRAMEGEN'] = '0' }
     '2x'  { $settings['VICTORY_FRAMEGEN_FRAMES'] = '1' }
-    default { $settings['VICTORY_FRAMEGEN_FRAMES'] = '3' }
+    { $_ -in 'max', '4x' } { $settings['VICTORY_FRAMEGEN_FRAMES'] = '3' }
+    default { $settings['VICTORY_FRAMEGEN_FRAMES'] = '2' }
 }
 if ($cfg -and $cfg.xess -and -not $NoXess -and -not $settings.ContainsKey('VICTORY_XESS_DIR')) {
     if (Test-Path (Join-Path $cfg.xess 'libxess.dll')) { $settings['VICTORY_XESS_DIR'] = $cfg.xess } else { Write-Host "XeSS folder $($cfg.xess) is gone; using the title's own upscaler." -ForegroundColor Yellow }

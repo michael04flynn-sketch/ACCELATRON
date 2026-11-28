@@ -474,24 +474,32 @@ pub(crate) fn builder_runs() -> bool {
     // Free RAM under the floor: the builder rests (its stages all or none, as when one cannot be bound). A run
     // of 300 s of world with it on ran the PC out of memory 296 s in (`0x8007000E` in a state prelude, the frame
     // 1.6 s, the process gone); free RAM had been 0.0 to 1 GB for minutes. `VICTORY_BVH_MIN_FREE_MB` sets the
-    // floor (default 1,024; 0: none).
+    // floor (default 512; 0: none). A floor of 1 to 1.5 GB made the builder rest nearly all the time: free RAM is 0.2 to 1 GB in the world.
     static MIN_FREE: OnceLock<u64> = OnceLock::new();
     let floor = *MIN_FREE.get_or_init(|| {
-        std::env::var("VICTORY_BVH_MIN_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+        std::env::var("VICTORY_BVH_MIN_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 20
     });
-    if floor > 0 && let Some(free) = crate::host::available_physical_ram() && free < floor {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CALLS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    // (what it did, said every 30 s: calls that ran, calls that rested for memory, calls skipped by the level)
+    let say = |free_mb: u64| {
         let now = crate::host::now_ms();
         if now >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
-            SAID.store(now + 10_000, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(free_mb = free >> 20, floor_mb = floor >> 20, "the ray-tracing structure builder rests: the PC is short of free RAM");
+            SAID.store(now + 30_000, std::sync::atomic::Ordering::Relaxed);
+            let [ran, rested, skipped] = [0, 1, 2].map(|i| CALLS[i].load(std::sync::atomic::Ordering::Relaxed));
+            tracing::info!(ran, rested, skipped, free_mb, floor_mb = floor >> 20, "the ray-tracing structure builder so far: calls that ran, rested for lack of free RAM, skipped by the level");
         }
+    };
+    if floor > 0 && let Some(free) = crate::host::available_physical_ram() && free < floor {
+        CALLS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        say(free >> 20);
         return false;
     }
     // The level: one frame in so many (all of a frame's stages, or none).
     static EVERY: OnceLock<u64> = OnceLock::new();
     let every = *EVERY.get_or_init(|| builder_every(std::env::var("VICTORY_RT_LEVEL").ok().as_deref()));
     if every > 1 && !crate::frame::current().is_multiple_of(every) {
+        CALLS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -499,6 +507,8 @@ pub(crate) fn builder_runs() -> bool {
         return false;
     }
     if b.whole {
+        CALLS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        say(0);
         return true;
     }
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();

@@ -119,10 +119,11 @@ param(
 $profiles = @{
     Lean     = @{ CardBuffersMB = 128;  TextureCapMB = 2048; RoomPercent = 70; ReserveMB = 4096 }
     # (Balanced: 88 % of the card's budget for textures, up from 85: a little more room for them)
-    # (Balanced: RAM kept free 1,536 MB, down from 3,072: with free RAM at 0.3 to 1.5 GB in the world a reserve of 2.5 GB left the
-    # texture budget equal to what was in use, so no texture was made but out of the pool's free space. The pool's blocks are half the size now
-    # (VICTORY_POOL_BLOCK_MB, 32) and give memory back sooner, which is what the 512 MB goes to textures with)
-    Balanced = @{ CardBuffersMB = 512;  TextureCapMB = 0;    RoomPercent = 88; ReserveMB = 1536 }
+    # (Balanced: 88 % of the card's budget for textures; 2,560 MB of RAM kept free, down from 3,072. A reserve of 1,536 MB
+    # gave no more textures in a 300 s run: free RAM in the world is 0.2 to 1.5 GB, under any reserve that is safe, so the
+    # texture budget stays what is in use whatever the reserve is; more room has to come from the game using less, which the
+    # texture pool's 32 MB blocks (VICTORY_POOL_BLOCK_MB) and the memory diet in docs\intel-arc.md are for)
+    Balanced = @{ CardBuffersMB = 512;  TextureCapMB = 0;    RoomPercent = 88; ReserveMB = 2560 }
     Fast     = @{ CardBuffersMB = 1024; TextureCapMB = 0;    RoomPercent = 92; ReserveMB = 2560 }
 }
 foreach ($name in 'CardBuffersMB', 'TextureCapMB', 'RoomPercent', 'ReserveMB') {
@@ -327,6 +328,8 @@ if ($logPath) {
     Write-Host "Memory timeline: $memPath"
 }
 
+# A copy of the saves and settings outside the host's own (scripts\saves.ps1; nothing is copied when nothing changed).
+try { & (Join-Path $PSScriptRoot 'saves.ps1') -Quiet } catch { Write-Host "(the saves backup failed: $_)" }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $repo   # victory.toml is looked for here
 try {
@@ -356,6 +359,7 @@ $meaning = switch ($exitCode) {
 }
 $summary = "Exit code $exitCode $(if ($meaning) { "($meaning) " })after {0:N0} s." -f $clock.Elapsed.TotalSeconds
 Write-Host $summary
+try { & (Join-Path $PSScriptRoot 'saves.ps1') -Quiet } catch { Write-Host "(the saves backup failed: $_)" }
 # Where a frame's time went, from the last statistics the run printed: how busy the card was and
 # how much title-buffer memory the CPU compared (the figures to set against a run with other settings).
 if ($logPath -and (Test-Path $logPath)) {
