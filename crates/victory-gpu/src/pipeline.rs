@@ -551,6 +551,13 @@ pub(crate) fn builder_rests(why: &'static str) {
 /// Whether the structure builder may run: `VICTORY_BVH_BUILDER=1` yes, any other value no; unset, yes on an
 /// Intel adapter (an Arc B390 ran all 53 of its programs and the title's frames lost the stale-light noise the
 /// missing rays leave, `docs/intel-arc.md`) and no elsewhere, until a run has shown it there.
+/// [`builder_allowed`] as this run's environment and adapter say it (for `make::left_out`: the builder is
+/// "off" only where it does not run, which on an Intel adapter is not the same as the variable not being 1).
+#[cfg(windows)]
+pub(crate) fn builder_configured() -> bool {
+    builder_allowed(std::env::var("VICTORY_BVH_BUILDER").ok().as_deref(), crate::host::intel())
+}
+
 #[cfg(any(windows, test))]
 fn builder_allowed(value: Option<&str>, intel: bool) -> bool {
     match value.map(str::trim) {

@@ -72,8 +72,9 @@ if ($SkipPreload) { Write-Host 'skipped (-SkipPreload)' }
 else {
     $arguments = @{ Exe = $Exe; Build = $Build; Jobs = $Jobs }
     if ($Force) { $arguments['Force'] = $true }
+    $global:LASTEXITCODE = $null   # (the preload script sets it only when it fails)
     & (Join-Path $PSScriptRoot 'preload-intel.ps1') @arguments
-    if ($LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish (see above). The game still runs; it will do the rest itself, slower. Run this again to go on.' -ForegroundColor Yellow }
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish (see above). The game still runs; it will do the rest itself, slower. Run this again to go on.' -ForegroundColor Yellow }
 }
 
 $xess = $null

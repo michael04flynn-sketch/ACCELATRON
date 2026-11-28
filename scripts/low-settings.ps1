@@ -11,7 +11,7 @@
 param(
     [switch]$Show,
     [switch]$Restore,
-    # The folder of the title's storage; by default the one under %LOCALAPPDATA%\victory\data that has a settings.xml.
+    # The settings.xml file itself; by default the first one found under %LOCALAPPDATA%\victory\data\<title>\storage\settings.
     [string]$Settings
 )
 
@@ -67,6 +67,9 @@ foreach ($key in $wanted.Keys) {
 }
 if ($Show) { exit 0 }
 if ($changes.Count -eq 0) { Write-Host 'Already on the low preset: nothing written.'; exit 0 }
-if (-not (Test-Path $copy)) { Copy-Item $Settings $copy }
+# The title writes this file itself, and holds it while it runs.
+if (Get-Process -Name 'game_scarlett_master', 'victory' -ErrorAction SilentlyContinue) { Write-Host 'The game is running: close it first, then run this again.'; exit 1 }
+# (A failed copy stops here: the file is never rewritten without its copy.)
+if (-not (Test-Path $copy)) { Copy-Item $Settings $copy -ErrorAction Stop }
 [System.IO.File]::WriteAllText($Settings, $text, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Wrote $($changes.Count) values to $Settings (the file as it was: $copy)."

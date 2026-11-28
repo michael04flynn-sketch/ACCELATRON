@@ -1488,10 +1488,14 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool) -> bool {
             let bytes = run * PAGE;
             let one = run > 1
                 && if one_placeholder(&mut physical, base, bytes) {
-                    if !map(&mut physical, base, bytes, slices[k].clone()) {
-                        return false;
+                    // Quiet, and page by page when it fails: the record of a hole can be stale (the title mapped or
+                    // reserved part of the range since), and `one_placeholder` does not look at the memory.
+                    if map_as(&mut physical, base, bytes, slices[k].clone(), true) {
+                        true
+                    } else {
+                        physical.holes.remove(&base);
+                        false
                     }
-                    true
                 } else {
                     // Memory no view of ours left holes in: mostly part of one
                     // placeholder the title reserved, which is cut there (else

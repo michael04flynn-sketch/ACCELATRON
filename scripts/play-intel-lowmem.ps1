@@ -301,8 +301,9 @@ if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 $Exe = (Resolve-Path $Exe).Path
 
 if ($Preload) {
+    $global:LASTEXITCODE = $null   # (the preload script sets it only when it fails)
     & (Join-Path $PSScriptRoot 'preload-intel.ps1') -Exe $Exe -Build $Build
-    if ($LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish (see above); starting anyway.' }
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish (see above); starting anyway.' }
 }
 
 # Memory pre-flight. On this kind of PC the card's budget is system memory, and the title's

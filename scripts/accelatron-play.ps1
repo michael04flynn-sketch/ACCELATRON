@@ -35,8 +35,8 @@ param(
     [string]$Ambient = '1.0',
     [switch]$NoTwin,
     [switch]$NoXess,
-    [string]$RayTracing = 'off',
-    [string]$FrameGen = '2x',
+    [ValidateSet('off', 'low', 'medium', 'high')][string]$RayTracing = 'off',
+    [ValidateSet('off', '2x', '3x', '4x', 'max')][string]$FrameGen = '2x',
     [switch]$NoPreload,
     [switch]$Capture,
     [double]$MinFreeGB = 16,
@@ -58,8 +58,9 @@ if (-not (Test-Path (Join-Path $repo "target\$Build\victory.exe"))) {
 }
 
 if (-not $NoPreload) {
+    $global:LASTEXITCODE = $null   # (the preload script sets it only when it fails)
     & (Join-Path $PSScriptRoot 'preload-intel.ps1') -Exe $Exe -Build $Build | Out-Host
-    if ($LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish; starting anyway (the game does the rest itself).' -ForegroundColor Yellow }
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { Write-Host 'The preload did not finish; starting anyway (the game does the rest itself).' -ForegroundColor Yellow }
 }
 
 $settings = @{}
@@ -68,18 +69,16 @@ if ($NoTwin) { $settings['VICTORY_MESH_TWIN'] = '0' }
 $launcher = @{}
 if ($RayTracing -eq 'off') {
     # (the launcher's default: VICTORY_RT_TRACE=0 and VICTORY_BVH_BUILDER=0)
-    $settings['VICTORY_BVH_BUILDER'] = '0'
+    if (-not $settings.ContainsKey('VICTORY_BVH_BUILDER')) { $settings['VICTORY_BVH_BUILDER'] = '0' }
 } else {
     # The title's passes run every frame, and the builder at the level asked for (they are the ones that read its structures).
     $launcher['RtTrace'] = 'every'
     if (-not $settings.ContainsKey('VICTORY_RT_LEVEL')) { $settings['VICTORY_RT_LEVEL'] = $RayTracing }
 }
-switch ($FrameGen) {
-    'off' { $settings['VICTORY_FRAMEGEN'] = '0' }
-    '2x'  { $settings['VICTORY_FRAMEGEN_FRAMES'] = '1' }
-    { $_ -in 'max', '4x' } { $settings['VICTORY_FRAMEGEN_FRAMES'] = '3' }
-    default { $settings['VICTORY_FRAMEGEN_FRAMES'] = '2' }
-}
+# (-More wins, as in the launcher.)
+$frames = switch ($FrameGen) { 'off' { $null } '2x' { '1' } { $_ -in 'max', '4x' } { '3' } default { '2' } }
+if ($FrameGen -eq 'off') { if (-not $settings.ContainsKey('VICTORY_FRAMEGEN')) { $settings['VICTORY_FRAMEGEN'] = '0' } }
+elseif (-not $settings.ContainsKey('VICTORY_FRAMEGEN_FRAMES')) { $settings['VICTORY_FRAMEGEN_FRAMES'] = $frames }
 if ($cfg -and $cfg.xess -and -not $NoXess -and -not $settings.ContainsKey('VICTORY_XESS_DIR')) {
     if (Test-Path (Join-Path $cfg.xess 'libxess.dll')) { $settings['VICTORY_XESS_DIR'] = $cfg.xess } else { Write-Host "XeSS folder $($cfg.xess) is gone; using the title's own upscaler." -ForegroundColor Yellow }
 }
@@ -87,6 +86,6 @@ $arguments = @{ Exe = $Exe; Build = $Build; Profile = $Profile; MinFreeGB = $Min
 foreach ($k in $launcher.Keys) { $arguments[$k] = $launcher[$k] }
 if ($Capture) { $arguments['Capture'] = $true }
 Write-Host ''
-Write-Host "Starting the game ($Profile profile, ray tracing $RayTracing, frame generation $FrameGen, lighting stand-in $(if ($settings.ContainsKey('VICTORY_AMBIENT')) { $settings['VICTORY_AMBIENT'] } elseif ($Ambient -and $Ambient -ne 'off') { $Ambient } else { 'off' }), meshes $(if ($NoTwin) { 'skipped' } else { 'as compute twins' }))." -ForegroundColor Green
+Write-Host "Starting the game ($Profile profile, ray tracing $RayTracing, frame generation $FrameGen, lighting stand-in $(if ($settings.ContainsKey('VICTORY_AMBIENT')) { $settings['VICTORY_AMBIENT'] } elseif ($Ambient -and $Ambient -ne 'off') { "$Ambient$(if ($RayTracing -ne 'off') { ' (only in frames the builder does not run)' })" } else { 'off' }), meshes $(if ($NoTwin) { 'skipped' } else { 'as compute twins' }))." -ForegroundColor Green
 Write-Host 'If it waits on "ACCOUNT PICKER / PLAYER", press Enter.'
 & (Join-Path $PSScriptRoot 'play-intel-lowmem.ps1') @arguments

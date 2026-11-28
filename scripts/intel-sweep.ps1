@@ -205,8 +205,9 @@ $experiments = [ordered]@{
     'xess-cores0'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_FAST_CORES = '0'; VICTORY_FAST_WIDE = '0' } }
     'xess-tex512'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '512' } }
     'xess-tex1024'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '1024' } }
-    'bvh'            = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1' } }
-    'bvh-quarantine' = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1'; VICTORY_BVH_QUARANTINE = '1' } }
+    # (the launcher's default is no ray tracing, VICTORY_RT_TRACE=0 and the builder off; these run the builder with the title's passes)
+    'bvh'            = @{ MeshTest = ''; RtTrace = 'every'; More = @{ VICTORY_BVH_BUILDER = '1' } }
+    'bvh-quarantine' = @{ MeshTest = ''; RtTrace = 'every'; More = @{ VICTORY_BVH_BUILDER = '1'; VICTORY_BVH_QUARANTINE = '1' } }
     # nothing is ever let go (host copies of title buffers and textures stay): if the hang goes, a view in
     # the heap that a shader picks by an index reads memory the host had given back
     'no-sweep'     = @{ More = @{ VICTORY_SWEEP = '0'; VICTORY_TEXTURE_SWEEP = '0' } }
@@ -417,12 +418,13 @@ foreach ($item in $plan) {
         if (-not $frames) { $frames = Join-Path $logs ('frames-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
         $more = @{}
         if ($splat['More']) { foreach ($k in $splat['More'].Keys) { $more[$k] = $splat['More'][$k] } }
-        $more['VICTORY_CAPTURE'] = Join-Path $frames $name
+        $more['VICTORY_CAPTURE'] = Join-Path $frames ($item.Label -replace '[^\w.#-]', '_')
         $more['VICTORY_CAPTURE_WORLD'] = '1'
         $more['VICTORY_CAPTURE_WORLD_ALSO'] = '60,120,180,240,300,400,500'
         New-Item -ItemType Directory -Force -Path $more['VICTORY_CAPTURE'] | Out-Null
         $splat['More'] = $more
     }
+    if ($splat['More'] -and -not $env:XESS_DIR -and ($splat['More'].Values -contains '{xess}')) { Write-Host '  XESS_DIR is not set: this run has no XeSS although its name says so.' -ForegroundColor Yellow }
     if ($splat['More']) { $m2 = @{}; foreach ($k in $splat['More'].Keys) { $m2[$k] = ([string]$splat['More'][$k]).Replace('{logs}', $logs).Replace('{xess}', [string]$env:XESS_DIR) }; $splat['More'] = $m2 }
     $started = Get-Date
     $job = Start-Job -ScriptBlock { param($launcher, $splat) & $launcher @splat } -ArgumentList $Launcher, $splat

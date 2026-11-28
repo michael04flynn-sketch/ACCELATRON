@@ -108,11 +108,10 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
-/// A switch set to `0` while the structure builder is off
-/// (`VICTORY_BVH_BUILDER` not 1).
+/// A switch set to `0` while the structure builder is off: where it does not run, by the builder's own rule
+/// (`VICTORY_BVH_BUILDER=1` yes, any other value no, unset: yes on an Intel adapter, no elsewhere).
 fn off_without_builder(switch: &str) -> bool {
-    std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
-        && std::env::var_os(switch).is_some_and(|v| v == "0")
+    !super::builder_configured() && std::env::var_os(switch).is_some_and(|v| v == "0")
 }
 
 /// Pipelines left out on purpose, as a test (both run unless asked; VIctory-AMD-UM's

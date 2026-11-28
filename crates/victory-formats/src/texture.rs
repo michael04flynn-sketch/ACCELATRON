@@ -829,6 +829,8 @@ pub fn format(dxgi: u32) -> Option<Format> {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),
         19..=22 | 44..=47 => (4, 1, true),
+        // (189 to 191 are console formats taken from VIctory-NVIDIA's table; 191's size of 4 bytes is not checked
+        // against a title's own use here: the public SDK header may call it a 2-byte format.)
         23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
         118..=120 => (2, 1, true),

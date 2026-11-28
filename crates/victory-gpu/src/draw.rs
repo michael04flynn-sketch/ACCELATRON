@@ -1480,7 +1480,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address)) => crate::shadow::find_root(address).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -2004,8 +2004,10 @@ impl State {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map_or(u64::MAX, |mb| mb << 20)
         });
+        // (`find_root`, as the readers of the same addresses: near a 4 MiB line a writer and a reader
+        // must not get two copies of the same memory.)
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::shadow::find_root(a)?;
             // SAFETY: a live buffer.
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
@@ -3248,7 +3250,22 @@ impl State {
                     None => self.user_value(true, 0, RootType::Table, 0),
                 };
                 let mut plain = None;
-                for offset in (0..1600u32).step_by(8) {
+                // A table made afresh for the draw holds only the slots up to the highest dword the program
+                // reads (`tables`): past that a handle names another table's slot or an unwritten one, and a
+                // descriptor of another kind bound to a Texture2D can fault the card. The title's own table
+                // (not made afresh) is whole.
+                let limit = if self.ambient_tables.iter().any(|m| m.0 == 0) {
+                    t.used
+                        .iter()
+                        .filter(|u| u.root == RootType::Table && u.slot == 0)
+                        .map(|u| u.table_offset_dwords / 8 * 8 + 8)
+                        .max()
+                        .unwrap_or(0)
+                        .min(1600)
+                } else {
+                    1600
+                };
+                for offset in (0..limit).step_by(8) {
                     let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
                     if stencil_view(Some(view.clone())) {
                         continue;

@@ -357,7 +357,17 @@ fn versions(dir: &Path) -> std::io::Result<Vec<Version>> {
     let mut out = Vec::new();
     for number in numbers {
         let version = dir.join(format!("v{number}"));
-        if let Some((name, display, blobs)) = load(&version)?
+        // A manifest that cannot be read is an error for the newest version (what is read must not fall back
+        // unseen), but not for an older one: one bad old manifest (a backup tool holding it) must not fail every read.
+        let loaded = match load(&version) {
+            Ok(loaded) => loaded,
+            Err(e) if !out.is_empty() => {
+                tracing::warn!(version = %version.display(), error = %e, "an older save version's manifest could not be read: it is left out");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some((name, display, blobs)) = loaded
             && complete(&version, &blobs)
         {
             out.push(Version { dir: version, highest, name, display, blobs });
@@ -716,7 +726,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
                 }
                 return Ok(blobs);
             }
-            Err(e) if e == BLOB_NOT_FOUND => return Err(e),
+            // (A name an older version does not have must not hide the damage the newer one was found to have.)
+            Err(e) if e == BLOB_NOT_FOUND && first.is_none() => return Err(e),
             Err(e) => {
                 first.get_or_insert(e);
             }
