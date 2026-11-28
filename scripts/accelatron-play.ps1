@@ -6,7 +6,7 @@
 # then starts the game through the Intel launcher with the ACCELATRON settings:
 #   - the title's mesh draws run as compute twins drawn by a vertex shader (the driver's own mesh pipeline
 #     stops this GPU; the twins did not in 4 of 4 runs of 140 to 300 s in the world)
-#   - the low preset: no ray tracing, XeSS frame generation on Low (2x), the indirect-light stand-in ON (0.8, with the
+#   - the low preset: no ray tracing, XeSS frame generation on Low (2x), the indirect-light stand-in ON (1.0, with the
 #     air capped and an estimate for reflections: without rays the title's own light is black or white, docs\intel-arc.md,
 #     2026-11-28). Put the title's own settings on the low preset too with  .\scripts\low-settings.ps1
 #   - the Balanced memory profile (-Profile Lean|Balanced|Fast)
@@ -14,7 +14,7 @@
 #
 #   -Exe <path>      the game (default: the one setup.ps1 remembered)
 #   -Profile         Lean (least RAM, slowest), Balanced (default), Fast (most RAM)
-#   -Ambient <x>     the light stand-in's share of its estimate: 0.8 (default), 1; 'off' is the title's own light
+#   -Ambient <x>     the light stand-in's share of its estimate: 1.0 (default), 0.8, 1.4; 'off' is the title's own light
 #   -NoTwin          do not draw the meshes at all (the old, stable-but-empty mode)
 #   -NoXess          the title's own upscaler even if setup was given -XessDir (Intel XeSS)
 #   -RayTracing <l>  the console's ray tracing: off (default: its passes never run and the structure builder is off), or
@@ -32,7 +32,7 @@
 param(
     [string]$Exe,
     [ValidateSet('Lean', 'Balanced', 'Fast')][string]$Profile = 'Balanced',
-    [string]$Ambient = '0.8',
+    [string]$Ambient = '1.0',
     [switch]$NoTwin,
     [switch]$NoXess,
     [string]$RayTracing = 'off',

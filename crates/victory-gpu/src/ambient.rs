@@ -551,6 +551,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // blue, sunsets keep blue low, so neither is touched. (Seen on an RTX 5080
     // as a purple-blue glow on a lit sheet of paper: VIctory-NVIDIA.)
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // Blue without red and anything dim got past both lines: on an RX 9070 XT
+    // purple blotches stayed on paving in shade. Green under a quarter of the
+    // greater of red and blue is no light either (a clear sky's has half its
+    // blue in green, a lamp's two fifths of its red), at any brightness, and
+    // such a value goes whole (VIctory-AMD-UM).
+    if (was.g < 0.25 * max(was.r, was.b)) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -558,6 +564,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    // No colour gets more than the bound gives the whole: by brightness alone,
+    // which is mostly green, a value with little green was let through up to 55
+    // times the estimate in blue and 19 in red (VIctory-AMD-UM).
+    was = min(was, found * bound);
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));

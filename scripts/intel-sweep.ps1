@@ -109,6 +109,23 @@ $experiments = [ordered]@{
     # light, which without rays is black where the sun does not reach); light-nospec leaves out the reflections' estimate;
     # light-rt runs the title's rays through the structure builder (every frame: slow, rooms get their light, noise from
     # structures that overlap, docs\intel-arc.md).
+    # Still dark (2026-11-28, after VIctory-AMD-UM and VIctory-NV-2026-11-28 were read), with -Capture: neutral paints the stand-in
+    # for textures not there yet magenta (what is magenta is a texture that waited, not a dark one); amb10 and amb14 raise the
+    # stand-in's share; rtres0 leaves out the programs that shade the hits of rays that find nothing (VIctory-NVIDIA's default,
+    # VIctory-AMD-UM's test); reach0 is the root views' windows as they were before the reach fix.
+    'dk-neutral'     = @{ MeshTest = ''; More = @{ VICTORY_NEUTRAL = 'ff00ffff' } }
+    # The launcher's texture rates are the low-memory ones (64 MB a frame of uploads, 6 ms of early ones, 8 MB of picked views
+    # checked; the layer's own are 192, 12 and 32): texfast is the layer's, with the magenta stand-in to count what waits.
+    'dk-texfast'     = @{ MeshTest = ''; More = @{ VICTORY_NEUTRAL = 'ff00ffff'; VICTORY_TEXTURE_STAGE_MB = '192'; VICTORY_EARLY_TEXTURES_MS = '12'; VICTORY_PICKED_MB = '32' } }
+    # A slot shows a new texture only once its upload has run (VICTORY_SHOW_AFTER=1: off in the layer and not set by this
+    # launcher; VIctory-NVIDIA's, VIctory-AMD-UM's and scripts\play.ps1 set it): shown at once, a texture is seen half
+    # uploaded, as blocks of black on a shirt, and read by the lists on the card while it is made.
+    'dk-showafter'   = @{ MeshTest = ''; More = @{ VICTORY_SHOW_AFTER = '1' } }
+    'dk-showafter-tf' = @{ MeshTest = ''; More = @{ VICTORY_SHOW_AFTER = '1'; VICTORY_TEXTURE_STAGE_MB = '192'; VICTORY_EARLY_TEXTURES_MS = '12'; VICTORY_PICKED_MB = '32' } }
+    'dk-amb10'       = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT = '1.0' } }
+    'dk-amb14'       = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT = '1.4' } }
+    'dk-rtres0'      = @{ MeshTest = ''; More = @{ VICTORY_RT_RESOLVE = '0'; VICTORY_ACTIVATE_RAYS = '0' } }
+    'dk-reach0'      = @{ MeshTest = ''; More = @{ VICTORY_ROOT_REACH_KB = '0' } }
     'light-off'      = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT = '0'; VICTORY_AMBIENT_AIR = '0'; VICTORY_AMBIENT_SPECULAR = '0' } }
     'light-nospec'   = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT_SPECULAR = '0' } }
     'light-once'     = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT_ONCE = '1' } }

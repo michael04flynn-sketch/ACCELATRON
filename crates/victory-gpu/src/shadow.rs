@@ -5211,7 +5211,37 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// As [`find`] with no length, for a root view a shader only reads (a root
+/// constant buffer or shader resource view): outside buffer objects, with
+/// `VICTORY_ROOT_REACH_KB` ([`root_reach`]), an address that has less than that
+/// left in its 4 MiB cell gets a window that runs on over the next cell's
+/// line, so that a read past the line reads the title's next bytes, as on the
+/// console, where memory is one. (From VIctory-AMD-UM, 2026-11-28: the paint
+/// programs of vehicles bind root views with 560 bytes to 51 KB left to the
+/// line and read zeros past it: black or missing bodies and panels.)
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, 1, false, root_reach())
+}
+
+/// `VICTORY_ROOT_REACH_KB=<n>` in bytes (256 unset; to whole 64 KiB, at most
+/// the cell; 0: a root view outside buffer objects reads to its 4 MiB cell's
+/// end and zeros past it, as before). `VICTORY_ROOT_REACH_MB` is the same in MiB.
+fn root_reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = number("VICTORY_ROOT_REACH_KB").or_else(|| number("VICTORY_ROOT_REACH_MB").map(|mb| mb << 10)).unwrap_or(256);
+        if kb == 0 { 0 } else { (kb.min(4096) << 10).next_multiple_of(64 << 10) }
+    })
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, len, any, 0)
+}
+
+/// [`lookup`]; `reach`: for an ask without a length outside buffer objects,
+/// the bytes its window must hold from the address on (0: to the cell's end).
+fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5231,7 +5261,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, reach);
             }
         }
     }
@@ -5244,7 +5274,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, reach);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5532,9 +5562,29 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// The window (start, bytes) an ask of `[address, end)` is named by outside
+/// buffer objects ([`loose`]): on `grid` with a length, on the 4 MiB grid
+/// without, holding `reach` bytes from `address` on if that is more.
+fn ask_window(address: u64, end: u64, unsized_ask: bool, reach: u64, grid: u64) -> (u64, u64) {
+    if !unsized_ask {
+        return window_of(address, end, grid);
+    }
+    let (cell, len) = window_of(address, end, WINDOW);
+    let line = cell + WINDOW;
+    if reach == 0 || len != WINDOW || address.saturating_add(reach) <= line {
+        return (cell, len);
+    }
+    // A bridge over the line: the last `reach` bytes of the cell and the
+    // first of the next, one window for every root view that near the line.
+    let reach = reach.min(WINDOW);
+    (line - reach, 2 * reach)
+}
+
+/// `reach` ([`find_root`]): an ask without a length is named by the window
+/// that holds `reach` bytes from `address` on (not with `VICTORY_WINDOW_TAILS=1`).
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = ask_window(address, end, unsized_ask, reach, window());
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)

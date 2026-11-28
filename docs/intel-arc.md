@@ -1195,6 +1195,64 @@ for this launcher's default of that day (the same settings). The memory growth w
 `FLIP_REQUEUE` and `STALE_APART` against `QUICK_LOOKUPS`, `COPY_APART` and `READY_AFTER_STAGING` was enough alone. What is
 left slow is in its base code, not in a switch. It is parked, not part of this branch.
 
+## Still dark: VIctory-AMD-UM, VIctory-NV-2026-11-28 and a tester's report read, what was ported, what was measured (2026-11-28, evening)
+
+Four files were handed over: `VIctory-AMD-UM.zip` (an RX 9070 XT fork; 1.3 GB with its `target\`, of which the 284 text
+files were read), `VIctory-NV-2026-11-28 (1).zip` (the NVIDIA package of the day, its source), a tester's report zip
+(RTX 5060 Ti, 13 fps in the game; logs and a report) and a `victory.exe` (**not run, not opened**).
+Capture runs below are of the title's opening sequence, 53 to 71 world frames each, brightness sampled on every 16th
+pixel; the runs differ in timing, so the scenes are not frame for frame the same.
+
+### Ported
+
+| What | From | Where here |
+|---|---|---|
+| root views near a 4 MiB cell's line get a window that runs on over it (`VICTORY_ROOT_REACH_KB`, 256; `0` as before) | AMD-UM: vehicle paint programs bind root views 560 B to 51 KB before the line and read zeros past it: black or missing bodies and panels | `shadow.rs` (`find_root`, `ask_window`, `lookup_reaching`), `draw.rs` (`root_view` and the root table's find) |
+| the probes' leftover: green under a quarter of the greater of red and blue goes whole, and no colour may pass `bound` times the estimate | AMD-UM: purple blotches on paving in shade | `ambient.rs` pixel stage |
+| `VICTORY_NEUTRAL=<rrggbbaa>`: the stand-in for textures not there yet in a colour of its own | AMD-UM | `descriptor/host.rs` |
+| `VICTORY_RT_RESOLVE=0` and `VICTORY_ACTIVATE_RAYS=0`: with the builder off, leave out the pipelines `CS_RaytracingResolve` (shade the hits of rays that find nothing: some 1,000 draws a frame in the tester's report) and `CS_ScreenProbes_ActivateRays` | NV package (default there) and AMD-UM (test there); both run unless asked here | `pipeline/make.rs` |
+
+Not ported: AMD-UM's `VICTORY_LIST_TWINS_MOVE` (it moves an AMD raw-buffer descriptor; on this GPU it changes nothing),
+`VICTORY_SECTION_MB` (AMD's mapping workers), the band for the title's own light with rays (`VICTORY_AMBIENT_RT`, only
+with the builder on). Tests: 420 `victory-gpu`, 46 `victory-formats`.
+
+### What was measured (mean luma of 255; frames under 20; magenta-ish pixels)
+
+| run | mean luma | near black | magenta-ish pixels |
+|---|---|---|---|
+| launcher as it was (stand-in 0.8, texture rates 64/6/8, no show-after) | 45.8 | 36 of 68 | 0.13 % |
+| the same with `VICTORY_NEUTRAL=ff00ffff` | 65.7 | 17 of 53 | **0.52 %** |
+| the same with the layer's texture rates (192 MB, 12 ms, 32 MB) and the magenta stand-in | 47.5 | 35 of 68 | **0.10 %** |
+| stand-in 1.4 | 50.0 | 31 of 56 | 0.13 % |
+| `VICTORY_RT_RESOLVE=0`, `_ACTIVATE_RAYS=0` | 46.7 | 36 of 57 | 0.15 % |
+| the new launcher defaults (show-after, the layer's rates, stand-in 1.0) | 46.3 | 38 of 71 | 0.11 % |
+
+- **Textures that had not arrived were a large part of the dark and flat faces and clothes.** With the stand-in magenta the
+  picture's mean luma rose by 20 and the share of near-black frames fell from 53 % to 32 %; at the layer's own rates
+  (the launcher had cut them to 64 MB, 6 ms and 8 MB of picked views a frame) the magenta was gone again. Peak working set
+  21.0 GB against 20.7 GB, median frame 170 ms against 163 ms. The launcher now leaves the rates alone, except in `-Profile Lean`.
+- **`VICTORY_SHOW_AFTER=1`** (off in the layer, and not set by this launcher; the NVIDIA and AMD-UM launchers and
+  `scripts\play.ps1` set it): a slot shows a new texture only once its upload has run. The blocks of black on a shirt
+  (a texture seen half uploaded) were smooth in the frames of the two runs with it; 3 of 3 runs survived. Now set by the launcher.
+- **The stand-in's share is not what is dark.** 0.8, 1.0 and 1.4 move the mean luma by 4 and the near-black frames by 5 of
+  60: the dark faces do not come from missing light. Default 1.0, `-Ambient 1.4` for more.
+- **Leaving the ray-hit passes out** changed nothing measurable in the picture here (46.7 against 45.8; the title card's haze
+  looked whiter with it) and dropped 1,000 draws a frame. Not made a default.
+- **The title's own `rtDynamicShadows=true` hung the card (0x887A0006) 77 s into the run**, after two world frames; the low
+  preset's `false` (the settings script) stays. One run.
+
+### Not found: why skin is black
+
+In every run, with and without the builder, the faces of people in the dark van are black with lit eyes and hair, while
+the jumpsuit and shirt are lit. The magenta stand-in does not show on them (so it is not a texture waiting), the stand-in's
+share does not light them, and the ray-traced run has them black too. NV's notes name one cause on a host whose view heap
+is capped at 1,000,000 views, as this GPU's is: the title's heap has 1,245,184 slots, slots past the part kept in place are
+made afresh in the dynamic slots, and a view a shader picks there by a computed index reads null (`people, cables,
+shadows`: 60,149 reads in one of their runs, `descriptor/viewmap.rs`, `VICTORY_VIEW_MAP`). It is the lead that fits
+(people, black). It was tried on the merged build (`merge-nv`, `VICTORY_VIEW_MAP=1` with its switches off): the title ended
+with an access violation in its own code (0xC0000005) 98 s in, before the world's frames, and no picture came of it. It is
+not in this branch.
+
 ## Not known yet
 
 - **What the card stops on.** Not the output counts (3 of 3 runs, unperturbed) and not one program. Probably not the mesh

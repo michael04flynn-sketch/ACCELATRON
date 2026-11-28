@@ -432,6 +432,15 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // waited for before what it names goes.
             unsafe {
                 std::ptr::write_bytes(data, 0x80, 256);
+                // `VICTORY_NEUTRAL=<rrggbbaa>` (hex): the stand-in in that
+                // colour, to tell on screen what is a slot waiting for its
+                // texture (it takes the colour) from a texture that is there
+                // and black (it does not): `VICTORY_NEUTRAL=ff00ffff`.
+                // (From VIctory-AMD-UM.)
+                if let Some(rgba) = std::env::var("VICTORY_NEUTRAL").ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()) {
+                    std::ptr::copy_nonoverlapping(rgba.to_be_bytes().as_ptr(), data, 4);
+                    tracing::info!(rgba = format_args!("{rgba:08x}"), "the stand-in for textures not there yet has a colour of its own (VICTORY_NEUTRAL)");
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(

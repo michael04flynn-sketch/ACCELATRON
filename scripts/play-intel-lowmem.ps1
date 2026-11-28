@@ -45,7 +45,7 @@ param(
     # 1.5; 0 none: the brown veil of the day rooms); -NoReflections leaves out the estimate for reflections whose rays found
     # nothing (VICTORY_AMBIENT_SPECULAR=1: they take the sky's light otherwise, bright eyes and glass in dark rooms).
     # Settings of VIctory-NVIDIA's launcher (0.8, 1.5, 1), which it measured on its own card; not yet judged on this one.
-    [string]$Ambient = '0.8',
+    [string]$Ambient = '1.0',
     [double]$AmbientAir = 1.5,
     [switch]$NoReflections,
     # The title's heat haze pass and the decal heap's defragmentation, two compute programs (02384a60fda6f2d0 and
@@ -173,13 +173,14 @@ $lowMemory = @{
     VICTORY_INPLACE_MB                = '512'
     VICTORY_KEEP_SNAPSHOTS_MB         = '64'
     VICTORY_SNAPSHOT_POOL             = '128'
-    # Texture bytes uploaded per frame: the layer's per-frame rate, not a total cap.
-    # The default is 192 MB (96 MB under a 6 GiB budget); 256 raised it.
-    VICTORY_TEXTURE_STAGE_MB          = '64'
-    # Textures are uploaded ahead of need less often (default 12 ms a frame).
-    VICTORY_EARLY_TEXTURES_MS         = '6'
-    # Bytes of picked views checked per frame (default 32): less CPU time and memory traffic each frame.
-    VICTORY_PICKED_MB                 = '8'
+    # (The three texture rates, VICTORY_TEXTURE_STAGE_MB 64, VICTORY_EARLY_TEXTURES_MS 6 and VICTORY_PICKED_MB 8, are set
+    # only by -Profile Lean, below: with the magenta stand-in for textures not there yet, VICTORY_NEUTRAL=ff00ffff, the
+    # opening had 0.52 % magenta-ish pixels at those rates and 0.10 % at the layer's own (192, 12, 32), and the picture's
+    # mean luma fell from 65.7 to 47.5 as that stand-in went: a large part of the dark, flat faces and clothes were
+    # textures that had not arrived. Peak working set 21.0 GB against 20.7, the median frame the same.)
+    # A slot shows a new texture only once its upload has run (the layer has it off; VIctory-NVIDIA's, VIctory-AMD-UM's and
+    # scripts\play.ps1 set it): shown at once, a texture is seen half uploaded, as blocks of black on a shirt.
+    VICTORY_SHOW_AFTER                = '1'
     # Host-memory budgets (residency.rs): texture prefetch and staging are cut back while free
     # RAM or commit is low, and on a PC with 32 GiB of RAM or less even when they are not.
     VICTORY_RESIDENCY                 = '1'
@@ -212,6 +213,12 @@ if ($RtTrace -in 'every', '1') {
 } elseif ($RtTrace -ne '') {
     $lowMemory['VICTORY_RT_TRACE'] = $RtTrace
     if ($RtTrace -in '0', 'off', 'never') { $lowMemory['VICTORY_BVH_BUILDER'] = '0' }
+}
+if ($Profile -eq 'Lean') {
+    # The low-memory texture rates (the layer's own are 192, 12 and 32): fewer textures in time, less staging memory.
+    $lowMemory['VICTORY_TEXTURE_STAGE_MB'] = '64'
+    $lowMemory['VICTORY_EARLY_TEXTURES_MS'] = '6'
+    $lowMemory['VICTORY_PICKED_MB'] = '8'
 }
 if ($Ambient -and $Ambient -ne 'off' -and $Ambient -ne '0') {
     $lowMemory['VICTORY_AMBIENT'] = $Ambient

@@ -84,6 +84,8 @@ impl Pending {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
                 None
+            } else if left_out(&self.shaders) {
+                None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
@@ -97,6 +99,54 @@ impl Pending {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+}
+
+/// Whether a compute program of `shaders` has `name` in its container.
+fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// A switch set to `0` while the structure builder is off
+/// (`VICTORY_BVH_BUILDER` not 1).
+fn off_without_builder(switch: &str) -> bool {
+    std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+        && std::env::var_os(switch).is_some_and(|v| v == "0")
+}
+
+/// Pipelines left out on purpose, as a test (both run unless asked; VIctory-AMD-UM's
+/// form, VIctory-NVIDIA leaves them out by default): with the structure builder
+/// off, `VICTORY_RT_RESOLVE=0` leaves out the programs named
+/// `CS_RaytracingResolve` (they shade the hits of rays that find nothing: some
+/// 1,000 draws a frame in their report) and `VICTORY_ACTIVATE_RAYS=0`
+/// `CS_ScreenProbes_ActivateRays`. Their dispatches are dropped, as a
+/// pipeline not made is.
+fn left_out(shaders: &[Arc<Shader>]) -> bool {
+    static RT_RESOLVE: OnceLock<bool> = OnceLock::new();
+    static ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
+    static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    let rules = [
+        (*RT_RESOLVE.get_or_init(|| off_without_builder("VICTORY_RT_RESOLVE")), &b"CS_RaytracingResolve"[..], "VICTORY_RT_RESOLVE=0"),
+        (
+            *ACTIVATE_RAYS.get_or_init(|| off_without_builder("VICTORY_ACTIVATE_RAYS")),
+            &b"CS_ScreenProbes_ActivateRays"[..],
+            "VICTORY_ACTIVATE_RAYS=0",
+        ),
+    ];
+    for (i, (on, name, switch)) in rules.into_iter().enumerate() {
+        if on && named(shaders, name) {
+            if !SAID[i].swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    switch,
+                    program = %String::from_utf8_lossy(name),
+                    "pipelines of this program are left out on purpose, the structure builder being off (counted once; their dispatches are dropped)"
+                );
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// Pipelines not made for being on the list of those the driver's compiler
