@@ -100,6 +100,22 @@ $experiments = [ordered]@{
     # xess-kb1024 is the grid alone, to tell which of the two it was.
     'xess-tails'     = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOW_KB = '1024' } }
     'xess-kb1024'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_WINDOW_KB = '1024' } }
+    # Memory diet (2026-11-28): where the card stands in the world is 97 to 99 % of its budget (the runs that ended with
+    # 0x8007000E were all there), so each of these takes something off the card's use or the PC's. One step at a time:
+    # a = the grid of windows and the largest texture side, b = a + less card room for textures and title buffers,
+    # c = b + the cap on windows nothing holds and the smaller texture upload rate.
+    # Lighting without ray tracing (2026-11-28), with -Capture to look at the frames: base is the launcher's default (the
+    # stand-in for the indirect light on, reflections too); light-off is what every earlier Intel run had (the title's own
+    # light, which without rays is black where the sun does not reach); light-nospec leaves out the reflections' estimate;
+    # light-rt runs the title's rays through the structure builder (every frame: slow, rooms get their light, noise from
+    # structures that overlap, docs\intel-arc.md).
+    'light-off'      = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT = '0'; VICTORY_AMBIENT_AIR = '0'; VICTORY_AMBIENT_SPECULAR = '0' } }
+    'light-nospec'   = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT_SPECULAR = '0' } }
+    'light-once'     = @{ MeshTest = ''; More = @{ VICTORY_AMBIENT_ONCE = '1' } }
+    'light-rt'       = @{ MeshTest = ''; More = @{ VICTORY_RT_TRACE = '1'; VICTORY_BVH_BUILDER = '1'; VICTORY_AMBIENT = '0' } }
+    'diet-a'         = @{ MeshTest = ''; More = @{ VICTORY_WINDOW_KB = '1024'; VICTORY_TEXTURE_MAX = '512' } }
+    'diet-b'         = @{ MeshTest = ''; More = @{ VICTORY_WINDOW_KB = '1024'; VICTORY_TEXTURE_MAX = '512'; VICTORY_TEXTURE_ROOM_PERCENT = '78'; VICTORY_CARD_BUFFERS_MB = '256' } }
+    'diet-c'         = @{ MeshTest = ''; More = @{ VICTORY_WINDOW_KB = '1024'; VICTORY_TEXTURE_MAX = '512'; VICTORY_TEXTURE_ROOM_PERCENT = '78'; VICTORY_CARD_BUFFERS_MB = '256'; VICTORY_WINDOW_BUDGET_MB = '1024'; VICTORY_TEXTURE_STAGE_MB = '32' } }
     # Where the time goes with XeSS and frame generation on: the stacks of the busiest threads every 20 ms between second
     # 240 and 300 (the world starts 45 to 110 s in: run with -Seconds 320), counted into logs\profile-xess.txt; read it with
     # scripts\profile-report.py (it names the host's functions from the build's .pdb)

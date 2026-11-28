@@ -28,11 +28,30 @@ param(
     # the title's own memory (about 8 GB of private growth) is not something the host can cut.)
     [double]$MinFreeGB = 23,
     [switch]$Force,
-    # How often the title's ray-tracing and light-probe passes run (VICTORY_RT_TRACE): '4' every 4th frame, '0' never,
-    # empty (the default) every frame as the title asks. On this Arc the six that cost most are about 40 % of the card's
-    # time a frame; every 4th frame gave 6.69 fps against 5.94 in the same world window, never gave 6.66 (docs\intel-arc.md,
-    # 2026-11-28). What the picture loses in play is not known: those runs stayed in the opening sequence.
-    [string]$RtTrace = '',
+    # How often the title's ray-tracing and light-probe passes run (VICTORY_RT_TRACE): '0' never (the default: the low
+    # preset has no ray tracing, and with '0' the structure builder is switched off too, VICTORY_BVH_BUILDER=0, since
+    # nothing would read what it makes), '4' every 4th frame, 'every' (or '1') every frame as the title asks. On this Arc
+    # the six that cost most are about 40 % of the card's time a frame; every 4th frame gave 6.69 fps against 5.94 in the
+    # same world window, never gave 6.66 (docs\intel-arc.md, 2026-11-28). What the picture loses in play is not known:
+    # those runs stayed in the opening sequence.
+    [string]$RtTrace = '0',
+    # Frame generation of XeSS (VICTORY_FRAMEGEN_FRAMES, which needs the XeSS folder in victory.toml): Low makes one frame
+    # between two of the title's (2x), High two (3x, the layer's own default), Off none (VICTORY_FRAMEGEN=0).
+    [ValidateSet('Low', 'High', 'Off')][string]$FrameGen = 'Low',
+    # The stand-in for the indirect light the title's ray tracing would give (VICTORY_AMBIENT, ambient.rs), used while ray
+    # tracing is off: without rays everything the sun does not hit is black or holds blocks of stale light, which was the
+    # broken lighting of every Intel run so far (the launcher set none). A number is the share of the estimate (0.8), 'off'
+    # leaves the title's own. -AmbientAir caps what the air scatters at a multiple of the light around (VICTORY_AMBIENT_AIR,
+    # 1.5; 0 none: the brown veil of the day rooms); -NoReflections leaves out the estimate for reflections whose rays found
+    # nothing (VICTORY_AMBIENT_SPECULAR=1: they take the sky's light otherwise, bright eyes and glass in dark rooms).
+    # Settings of VIctory-NVIDIA's launcher (0.8, 1.5, 1), which it measured on its own card; not yet judged on this one.
+    [string]$Ambient = '0.8',
+    [double]$AmbientAir = 1.5,
+    [switch]$NoReflections,
+    # The title's heat haze pass and the decal heap's defragmentation, two compute programs (02384a60fda6f2d0 and
+    # 731a39171b568298) left out by default: run, they smear the picture and cost 5.6 ms of the card a frame
+    # (VIctory-NVIDIA's findings; both hashes are in this PC's pipeline lists). -KeepHazeAndDefrag runs them.
+    [switch]$KeepHazeAndDefrag,
     # Free commit (RAM + pagefile, GB) below which the run is not started.
     [double]$MinCommitGB = 20,
     # Use title memory in place instead of copying it (VICTORY_INPLACE=1, see below).
@@ -188,7 +207,26 @@ if (-not $NoFastWide) { $lowMemory['VICTORY_FAST_WIDE'] = '1' }
 # -More @{VICTORY_MAP_THREADS='8'; VICTORY_MAP_RUNS='0'} gives the old way back.
 $lowMemory['VICTORY_MAP_THREADS'] = '1'
 $lowMemory['VICTORY_MAP_RUNS'] = '1'
-if ($RtTrace -ne '') { $lowMemory['VICTORY_RT_TRACE'] = $RtTrace }
+if ($RtTrace -in 'every', '1') {
+    # (as the title asks: nothing set)
+} elseif ($RtTrace -ne '') {
+    $lowMemory['VICTORY_RT_TRACE'] = $RtTrace
+    if ($RtTrace -in '0', 'off', 'never') { $lowMemory['VICTORY_BVH_BUILDER'] = '0' }
+}
+if ($Ambient -and $Ambient -ne 'off' -and $Ambient -ne '0') {
+    $lowMemory['VICTORY_AMBIENT'] = $Ambient
+    if ($AmbientAir -gt 0) { $lowMemory['VICTORY_AMBIENT_AIR'] = [string]$AmbientAir }
+    if (-not $NoReflections) { $lowMemory['VICTORY_AMBIENT_SPECULAR'] = '1' }
+}
+if (-not $KeepHazeAndDefrag) {
+    $leftOut = '02384a60fda6f2d0,731a39171b568298'
+    $SkipPipelines = if ($SkipPipelines) { "$SkipPipelines,$leftOut" } else { $leftOut }
+}
+switch ($FrameGen) {
+    'Low'  { $lowMemory['VICTORY_FRAMEGEN_FRAMES'] = '1' }
+    'High' { $lowMemory['VICTORY_FRAMEGEN_FRAMES'] = '2' }
+    'Off'  { $lowMemory['VICTORY_FRAMEGEN'] = '0' }
+}
 if ($MeshStrict) { $lowMemory['VICTORY_MESH_OUTPUT_STRICT'] = '1' }
 if ($SkipFsr4) {
     $fsr4 = '32aa8384586e0f12,3d147e8190574516,47d8c225abfcb246,528278df1274cb33,55c46e739fa0796a,6a6c7b7fde59134f,80a0178d3a9d8d12,85dea520c893a3d9,8cbd7f5b9ce7530c,8e614708143ef917,8fb5e4aa9c542c3f,ba578b59c8c28a57,c99e30956be0deaf,f46117391dd81461,f5ab5dcf95536794,f7fc6c984427fef3,fdce2a0a9fb1521a,17af85f170e66f30,477b52e73ddeb6f2,8b437ab61d8008fe'

@@ -1109,6 +1109,92 @@ file's 100-odd `[settings]` lines cannot be put in it: it would not load. What w
   `VICTORY_LEAVE_OUT=02384a60...` (the decal heap's defragmentation, 11.85 ms of the card a frame on that card) is not
   among the commands that cost most in this PC's per-command timing run.
 
+## Lighting without ray tracing, the low preset, the memory diet and the second NVIDIA package (2026-11-28, afternoon)
+
+### The lighting: what was missing, what was ported
+
+With ray tracing off (`VICTORY_RT_TRACE=0`, and the structure builder off with it) the title's indirect light has no
+rays to read, and `docs/fork-ray-tracing.md` of VIctory-NVIDIA says what that looks like: anything the sun does not hit is
+black, and the screen probes leave stale blocks. The stand-in for that light (`VICTORY_AMBIENT`, `ambient.rs`) existed
+here, but **the Intel launcher never set it**, so every Intel run without the builder had the title's own broken light.
+`scripts\play-intel-lowmem.ps1` now sets it with ray tracing off: `VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=1.5`,
+`VICTORY_AMBIENT_SPECULAR=1` (VIctory-NVIDIA's own launcher values; `-Ambient off`, `-AmbientAir 0` and `-NoReflections`
+undo them).
+
+Taken from the package `VIctory-NVIDIA.zip` (2026-11-28; GPL-3.0 like this fork; its text files were read, its `victory.exe`
+was **not run**, only its headers and strings were read):
+
+| What | Where | Why |
+|---|---|---|
+| a stand-in for reflections whose rays found nothing (`VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`) | `ambient.rs` (`Role::Miss`, the `REFLECT` pass), `draw.rs` (`ambient()` and a call after the indirect dispatch of `CS_RayMiss`) | those rays take the sky's light otherwise: bright eyes and glass in dark rooms. In a run here it followed 36 to 57 frames per 10 s (72 to 116 dispatches), surfaces opaque and alpha |
+| `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light instead of the stand-in's coming back to itself | `ambient.rs` (one more root constant, the shares in the cells' buffer) | rooms that settle at 1.9 times one bounce (the overexposed ones). Off by default; not run here |
+| the violet filter widened (blue over 2.5x green and over red is dropped from the probes' leftover) | `ambient.rs` | a purple-blue glow on a lit sheet of paper on an RTX 5080 |
+| BC7 rotation only for modes 4 and 5, console formats 189, 190, 191, no multisampled block-compressed layouts | `victory-formats` `bcpack.rs`, `texture.rs`, with their tests | the decoder applied the rotation bits of every mode, which swaps channels in a texture; the formats had no layout |
+| heat haze and decal defragmentation left out (`VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298`; `-KeepHazeAndDefrag` runs them) | launcher | smears the picture on their card; both hashes are in this PC's pipeline lists, but the per-command timing run here did not show them among the costly ones |
+
+What this fork's `ambient.rs` has that theirs does not stays (`VICTORY_AMBIENT_SETTLE`, the light probe); the two files had
+grown apart, so the merge is by hand (their features added to ours, 16 root constants where ours had 15).
+Unit tests: 46 in `victory-formats`, 5 in `ambient` (the specular setting, the roles by name including `CS_RayMiss_<hash>`
+and not the volumetric or screen-probe ones, the one-bounce model); clippy and `cargo xtask policy` clean.
+
+### What the captured frames show (three runs of 133 to 157 s, `-Capture`, the opening sequence)
+
+`base` is the new default, `light-off` is `VICTORY_AMBIENT=0`/`_AIR=0`/`_SPECULAR=0` (what every earlier Intel run had),
+`light-rt` is the title's rays through the builder every frame (`VICTORY_RT_TRACE=1`, `VICTORY_BVH_BUILDER=1`).
+Mean luma of the world frames (sampled every 16th pixel; the scenes are not frame for frame the same, the runs differ in
+timing): base 48.6, light-off 44.5, light-rt 54.0; near black (under 20 of 255) 26 of 53, 34 of 60 and 24 of 55; over 200
+(white-out) 1, 3 and 2 (the opening has real glare moments: the builder run has two too). So the stand-in moves the picture
+about half way from the old look to the ray-traced one, and **does not make it like it**. Seen in the frames:
+
+- the window scene at the end of the sequence is nearly the same in `base` and `light-rt`; `light-off` had a pure white frame
+  there (#1801) and a grey haze over the cell door (#1449);
+- faces in the dark van are black with eye glints in all three: the title's own light there is dim, and the ray-traced run
+  does not show more of them;
+- **still wrong in `base`**: a hard diagonal seam across a whole frame with another tint on each side (#1202; the jumpsuit in
+  `light-off` #1449 has it too, `light-rt` does not): not the stand-in's, probably a light volume or a quad of a mesh draw
+  cut short; pink 8x8 blocks on a shirt and a curtain (#1330, #1386, #1434; `light-off` has a pink strip too; in
+  `light-rt` the shirt is blue); one near-white hazy frame (#1210). The builder run has its own speckle (dark stipple on
+  walls, #1287) and moire on the door's mesh. None of these is chased yet.
+
+The frames are not in the repository (they are the title's pictures; `logs\` is ignored).
+
+### The low preset
+
+The title's own settings (`settings.xml` in its storage) were already at `graphicsQualityPreset` 0 with most shadow and
+quality values at their lowest; five were not: `rtDynamicShadows` true, `shadowParticleShadows` true, `motionBlur` true,
+`waterReflectionSSR` true and `manualMipBias` -1.5. `scripts\low-settings.ps1` sets those (and checks the rest), keeps the
+file as `settings.xml.before-low` and puts it back with `-Restore`; `-Show` changes nothing. The mip bias is set to -0.6,
+which is log2(1280/1920), what an upscaler from 720p to 1080p needs; -1.5 asks for levels sharper than the upscaled picture
+can show. The launcher now defaults to no ray tracing (`-RtTrace 0`, which also sets `VICTORY_BVH_BUILDER=0`) and frame
+generation Low (`-FrameGen Low` is `VICTORY_FRAMEGEN_FRAMES=1`: one frame between two of the title's; High is 2, the layer's
+own default; Off).
+
+### The memory diet (sweep experiments `diet-a`, `-b`, `-c`)
+
+The runs that ended with 0x8007000E were all at 97 to 99 % of the card's budget, so what was measured was card use.
+Low preset, 185 s of world each (`base`, then `diet-c` = `VICTORY_WINDOW_KB=1024`, `VICTORY_TEXTURE_MAX=512`,
+`VICTORY_TEXTURE_ROOM_PERCENT=78`, `VICTORY_CARD_BUFFERS_MB=256`, `VICTORY_WINDOW_BUDGET_MB=1024`,
+`VICTORY_TEXTURE_STAGE_MB=32`):
+
+| | private at the end | card in use of its budget | texture blocks | shared buffers alive | peak working set | frames |
+|---|---|---|---|---|---|---|
+| base | 20.1 GB | 12.4 of 13.7 GB (91 %) | 3.3 GB | 4.7 GB | 22.0 GB | 5.85 fps |
+| diet-c | 18.8 GB | 10.3 of 13.6 GB (76 %) | 2.5 GB | 3.7 GB | 20.4 GB | 4.22 fps (a compile ran in the same minutes: not a measure) |
+
+The windows of title memory did not shrink (3.0 GB against 3.2 GB: the finer grid only cuts asks with a length, and most
+are root views). **Not shown: what the diet costs in frames and in texture detail.** It is a set of switches, not yet a
+default: `-More @{...}` with the values above, or `-Only diet-c` in the sweep.
+
+### The first VIctory-NV merge, not pushed
+
+The `VIctory-NV.zip` patch (an RTX 5060 branch, its base newer than this fork's) was merged into this tree file by file, on
+the branch `merge-nv` of the author's own checkout. It compiles after the conflicts were resolved and passes its tests, but
+run here it held 34,343 host textures and 22 GB private when it ran out of memory (75 s into the world) with its defaults on;
+with all 23 of its default-on switches off it ran 4.44 fps and 22.0 GB over 335 s, against 5.5 to 5.9 fps and 20 to 21 GB
+for this launcher's default of that day (the same settings). The memory growth was bisected to a mix: neither half of
+`FLIP_REQUEUE` and `STALE_APART` against `QUICK_LOOKUPS`, `COPY_APART` and `READY_AFTER_STAGING` was enough alone. What is
+left slow is in its base code, not in a switch. It is parked, not part of this branch.
+
 ## Not known yet
 
 - **What the card stops on.** Not the output counts (3 of 3 runs, unperturbed) and not one program. Probably not the mesh
