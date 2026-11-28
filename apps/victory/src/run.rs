@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -7,6 +7,96 @@ use crate::{Console, Unimplemented};
 #[cfg(windows)]
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
+
+/// The executable to run: the one given, or the one in the folder given or
+/// configured (`[paths] game_dir`, `VICTORY_GAME_DIR`) that the title's
+/// manifest names, else the folder's only executable.
+pub fn title_exe(given: Option<PathBuf>) -> Result<PathBuf> {
+    let path = match given {
+        Some(path) => path,
+        None => victory_core::Config::load()?.require_game_dir()?.to_path_buf(),
+    };
+    if !path.is_dir() {
+        return Ok(path);
+    }
+    let manifest = std::fs::read_to_string(path.join("MicrosoftGame.config")).unwrap_or_default();
+    if let Some(name) = executable_name(&manifest)
+        && path.join(name).is_file()
+    {
+        return Ok(path.join(name));
+    }
+    let exes: Vec<PathBuf> = std::fs::read_dir(&path)
+        .with_context(|| format!("reading the game folder {}", path.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+        .collect();
+    match exes.as_slice() {
+        [exe] => Ok(exe.clone()),
+        [] => anyhow::bail!("the game folder {} holds no executable: is it the folder of your dump?", path.display()),
+        _ => anyhow::bail!(
+            "the game folder {} holds {} executables and no MicrosoftGame.config that names one: give the executable itself",
+            path.display(),
+            exes.len()
+        ),
+    }
+}
+
+/// The `Name` of the manifest's first `<Executable>` element.
+fn executable_name(manifest: &str) -> Option<&str> {
+    let mut rest = manifest;
+    loop {
+        let at = rest.find("<Executable")?;
+        rest = &rest[at + "<Executable".len()..];
+        // `<ExecutableList>` and the like are other elements.
+        if rest.starts_with(|c: char| c.is_whitespace()) {
+            break;
+        }
+    }
+    let tag = &rest[..rest.find('>')?];
+    let mut attributes = tag;
+    while let Some(at) = attributes.find("Name") {
+        let before = attributes[..at].chars().next_back();
+        let after = attributes[at + 4..].trim_start();
+        attributes = &attributes[at + 4..];
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let Some(value) = after.strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let value = &value[1..];
+        return value.find(quote).map(|end| &value[..end]).filter(|name| !name.is_empty());
+    }
+    None
+}
+
+#[cfg(test)]
+mod title_exe_tests {
+    use super::*;
+
+    #[test]
+    fn the_manifest_names_the_executable() {
+        let manifest = r#"<?xml version="1.0"?><Game configVersion="1"><ExecutableList>
+            <Executable OverrideDisplayName="x" Name="game_master.exe" Id="Game" TargetDeviceFamily="Scarlett"/>
+            </ExecutableList></Game>"#;
+        assert_eq!(executable_name(manifest), Some("game_master.exe"));
+        assert_eq!(executable_name("<Game><Executable Name = 'a.exe'/></Game>"), Some("a.exe"));
+        assert_eq!(executable_name("<Game><ExecutableList></ExecutableList></Game>"), None);
+    }
+
+    #[test]
+    fn a_folder_with_one_executable_runs_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("title.exe"), b"").unwrap();
+        std::fs::write(dir.path().join("data.bin"), b"").unwrap();
+        assert_eq!(title_exe(Some(dir.path().to_owned())).unwrap(), dir.path().join("title.exe"));
+        std::fs::write(dir.path().join("other.exe"), b"").unwrap();
+        assert!(title_exe(Some(dir.path().to_owned())).is_err());
+        std::fs::write(dir.path().join("MicrosoftGame.config"), r#"<Executable Name="other.exe"/>"#).unwrap();
+        assert_eq!(title_exe(Some(dir.path().to_owned())).unwrap(), dir.path().join("other.exe"));
+    }
+}
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -53,6 +143,10 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // The title runs here: the telemetry starts with the host device
+        // (not in `shaders` or `warm`, which open the card too).
+        #[cfg(windows)]
+        victory_hle::enable_telemetry();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -62,8 +156,8 @@ pub fn run(
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        Some(build) => victory_core::say!("build          {} ({hash})", build.label),
+        None => victory_core::say!("build          unknown ({hash})"),
     }
 
     let images = cfg.cache_subdir("images")?;
@@ -77,7 +171,7 @@ pub fn run(
         // Select the provider before the first lookup builds the import registry.
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
-            .with_context(|| format!("loading FSR 4.1.2 from {}", dir.display()))?;
+            .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
@@ -111,7 +205,9 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
-    println!(
+    // Its code's accesses are the title's (the memory census's probe).
+    victory_hle::title_code(image.base(), image.info().size_of_image as usize);
+    victory_core::say!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
@@ -128,7 +224,7 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
+    victory_core::say!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
         storage.display(),
@@ -143,11 +239,12 @@ pub fn run(
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
-    println!("console        {}", victory_hle::console::current().name());
+    victory_core::say!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        println!("title dll      {name} at {:#x}", dll.base());
+        victory_core::say!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        victory_hle::title_code(dll.base(), dll.info().size_of_image as usize);
     }
     let imported: Vec<&str> = image
         .info()
@@ -165,7 +262,7 @@ pub fn run(
             title_dir.display(),
             if absent.len() == 1 { "it" } else { "them" },
         );
-        println!("missing dlls   {message}");
+        victory_core::say!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
         // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
@@ -185,7 +282,7 @@ pub fn run(
         dlls: &dlls,
     };
     let show = |name: &str, report: BindReport| {
-        println!(
+        victory_core::say!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
             report.host,
@@ -193,7 +290,7 @@ pub fn run(
             report.missing.len()
         );
         for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
+            victory_core::say!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
     for (name, dll) in &dlls {
@@ -216,7 +313,7 @@ pub fn run(
         // marks are a static.
         let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        victory_core::say!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
@@ -233,13 +330,13 @@ pub fn run(
                 // SAFETY: the image stays mapped and nothing of it has run yet.
                 let done = unsafe { apply(image.base(), size, rate, &SITES) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
+                victory_core::say!(
                     "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
                     SITES.len(),
                     title_interval_us(rate, false)
                 );
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            None => victory_core::say!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
@@ -251,7 +348,7 @@ pub fn run(
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
     if !execute {
-        println!("not executing (pass --execute to start the title)");
+        victory_core::say!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     victory_loader::report_crashes();
@@ -260,6 +357,10 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The pipelines earlier runs drew with, before the title's first
+    // instruction (VICTORY_PRELOAD=1, the loading bar).
+    #[cfg(windows)]
+    crate::loading::run();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -277,7 +378,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     victory_hle::known_pipelines::flush();
-    println!("title exited with {code}");
+    victory_core::say!("title exited with {code}");
     Ok(())
 }
 
@@ -329,7 +430,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
+                    victory_core::say_err!("VIctory: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }
@@ -366,7 +467,7 @@ fn timers(base: usize, size: usize) {
                     format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
                 })
                 .collect();
-            eprintln!(
+            victory_core::say_err!(
                 "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
                 start.elapsed().as_millis(),
                 u32_at(FRAME_US),
@@ -481,12 +582,13 @@ impl LateDlls {
                     dlls: &new,
                 };
                 for (name, dll) in &new {
-                    println!(
+                    victory_core::say!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
+                    victory_hle::title_code(dll.base(), dll.info().size_of_image as usize);
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

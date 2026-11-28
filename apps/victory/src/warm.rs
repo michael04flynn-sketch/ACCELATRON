@@ -23,7 +23,47 @@ const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    let dir = cfg.cache_subdir("shaders")?.with_file_name("pipelines");
+    // (Before the first run that noted pipelines it is not there, and the
+    // files opened in it below failed with "path not found".)
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn select_pipelines(
+    keys: &[String],
+    done: &HashSet<&str>,
+    bad: &HashSet<String>,
+    early: &HashSet<&str>,
+    again: bool,
+    used: bool,
+    limit: Option<usize>,
+) -> Vec<usize> {
+    // Those earlier runs drew with first, the others in no order (by key).
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            (again || !done.contains(key))
+                && (again || !bad.contains(key))
+                && (!used || early.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.truncate(limit.unwrap_or(usize::MAX));
+    all
+}
+
+/// What `warm-done.txt` says its pipelines were made for: the translator and
+/// the driver (`fingerprint`, as `warm-bad.txt` has it) and the program that
+/// made them. NVIDIA's driver keeps the pipelines it compiled by program path,
+/// so those made by a `victory.exe` in another folder are not there for this
+/// one: a run from here would start cold although the list said made.
+fn made_for(fingerprint: &str, program: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(fingerprint.as_bytes());
+    // (Windows compares paths without case.)
+    h.update(program.to_string_lossy().to_lowercase().as_bytes());
+    h.finalize().to_hex()[..16].to_owned()
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -34,35 +74,33 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
+    // (The workers below are this program too.)
+    let made = made_for(&fingerprint, &std::env::current_exe().unwrap_or_default());
     let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
+    let bad_file = dir.join(known::WARM_BAD_FILE);
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
         if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
+            && of == made
         {
             done.insert(key);
         }
     }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad: HashSet<String> = if known::bad_list_disabled() {
+        HashSet::new()
+    } else {
+        let text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+        known::parse_bad_keys(&text, &fingerprint)
+    };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({made}), {} bad (fp={fingerprint}); {} to make, {jobs} processes",
         keys.len(),
         done.len(),
         bad.len(),
@@ -89,11 +127,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
-            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            let _ = writeln!(lock(&done_out), "{made} {}", keys[n]);
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
             lock(&state).2 += 1;
         },
     )?;
@@ -345,5 +383,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("worker unavailable"));
+    }
+
+    #[test]
+    fn select_pipelines_skips_current_bad_and_retries_on_again_or_new_fingerprint() {
+        let hex_key = |c: char| c.to_string().repeat(32);
+        let (k_done, k_bad_current, k_bad_old, k_legacy_bad, k_fresh) = (
+            hex_key('0'),
+            hex_key('1'),
+            hex_key('2'),
+            hex_key('3'),
+            hex_key('4'),
+        );
+        let keys = vec![
+            k_done.clone(),
+            k_bad_current.clone(),
+            k_bad_old.clone(),
+            k_legacy_bad.clone(),
+            k_fresh.clone(),
+        ];
+        let done = HashSet::from([k_done.as_str()]);
+        let early = HashSet::from([k_bad_current.as_str(), k_fresh.as_str()]);
+        let current_entry = known::format_bad_entry(&k_bad_current, "1111111111111111", "exit code: 0xc0000005");
+        assert_eq!(current_entry.split(' ').next(), Some(k_bad_current.as_str()));
+        let old_entry = known::format_bad_entry(&k_bad_old, "0000000000000000", "hung for 180 s");
+        let bad_text = format!(
+            "# comment\n\
+             {current_entry}\n\
+             {old_entry}\n\
+             {k_legacy_bad} legacy crash\n"
+        );
+        let bad = known::parse_bad_keys(&bad_text, "1111111111111111");
+        assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
+
+        // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None), vec![4, 2]);
+        // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None), vec![1, 4]);
+        // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
+        assert_eq!(
+            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),
+            vec![1, 4, 2, 3]
+        );
+    }
+
+    #[test]
+    fn pipelines_made_by_a_program_in_another_folder_are_not_made_for_this_one() {
+        let fingerprint = "0123456789abcdef";
+        let here = made_for(fingerprint, Path::new(r"C:\Games\victory\victory.exe"));
+        assert_eq!(here.len(), 16);
+        assert!(here.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(here, made_for(fingerprint, Path::new(r"c:\games\Victory\VICTORY.EXE")));
+        assert_ne!(here, made_for(fingerprint, Path::new(r"C:\build\release\victory.exe")));
+        assert_ne!(here, made_for("fedcba9876543210", Path::new(r"C:\Games\victory\victory.exe")));
+        assert_ne!(here, fingerprint);
     }
 }

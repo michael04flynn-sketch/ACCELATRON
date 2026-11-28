@@ -278,6 +278,8 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    #[cfg(windows)]
+    crate::frames::add(crate::frames::FRAME_WAIT_US, wait.min(limit).as_micros() as u64);
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         use crate::copystat::{C, add};

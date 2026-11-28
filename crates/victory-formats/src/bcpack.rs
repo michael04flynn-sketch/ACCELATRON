@@ -256,6 +256,14 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, &mut Vec::new())
+}
+
+/// As [`decode`], with the block records (about as many bytes as `dst`) in
+/// `records`, which the caller keeps for the next stream: a buffer that is
+/// already big enough costs a clear, not an allocation, whose fresh pages
+/// the system then hands over one fault at a time.
+pub fn decode_with(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, records: &mut Vec<u8>) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -274,9 +282,12 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    // Zeroed as a new buffer would be.
+    records.clear();
+    records.resize(blocks * stride, 0);
+    let records = &mut records[..];
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    lanes(tables, widths, per, blocks, |_| next.next(), records)?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -1559,10 +1570,19 @@ mod tests {
                 decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
             }
             let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+            // The same with the records' buffer kept from one stream to the
+            // next, as DirectStorage's workers keep it.
+            let mut kept = Vec::new();
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                decode_with(bc, std::hint::black_box(&src), &mut dst, &t, &mut kept).unwrap();
+            }
+            let reused = started.elapsed().as_secs_f64() / f64::from(runs);
             println!(
-                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block; records kept: {:.1} MB out/s",
                 (blocks * block) as f64 / secs / 1e6,
-                secs * 1e9 / blocks as f64
+                secs * 1e9 / blocks as f64,
+                (blocks * block) as f64 / reused / 1e6
             );
         }
     }

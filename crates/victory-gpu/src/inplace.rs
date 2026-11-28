@@ -409,6 +409,15 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// The end of the title view that `at` lies in, of those the runtime told
+/// of ([`title_memory_view`]), if it lies in one: one mapping, whose pages
+/// one change of protection can take together (`crate::watch`).
+pub(crate) fn view_end(at: usize) -> Option<usize> {
+    let v = views();
+    let (&base, &(bytes, _, _)) = v.views.range(..=at).next_back()?;
+    (at - base < bytes).then_some(base + bytes)
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

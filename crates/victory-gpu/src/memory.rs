@@ -1066,7 +1066,8 @@ pub(crate) fn ready(
     Some(Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
-        base,
+        // (Where shaders read the run: its host slots, `VICTORY_VIEW_MAP`.)
+        base: heap.shader_slot(base),
     })
 }
 

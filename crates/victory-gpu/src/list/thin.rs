@@ -248,9 +248,15 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            let piece = crate::insight::lists::Piece::begin();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            if let Some(piece) = piece {
+                piece.end();
+            }
+            let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(us, Relaxed);
+            crate::frames::add(crate::frames::TRANSLATE_US, us);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -305,7 +311,15 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    // Unset: 8, or half the processor's threads where it has fewer than 16
+    // (a Ryzen 5 3600's 12 give 6): with eight of ours translating beside the
+    // title's own threads, the submitting thread and the landing pool, six
+    // cores had more threads to run than they could.
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| (n.get() / 2).clamp(2, 8)))
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -362,6 +376,8 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    #[cfg(feature = "diagnostics")]
+    op_line(frames);
 }
 
 #[inline]
@@ -428,6 +444,9 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        /// Their names, by number (for [`op_line`]).
+        #[cfg(feature = "diagnostics")]
+        const PLAIN_NAMES: &[&str] = &[$(stringify!($op)),*];
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
@@ -499,6 +518,57 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+#[cfg(feature = "diagnostics")]
+const OTHER_NAMES: [&str; 17] = [
+    "RESET", "CLOSE", "UPLOAD", "BARRIER", "BARRIER_GROUPS", "VIEWPORTS", "SCISSORS", "BLEND_FACTOR", "HEAPS",
+    "COMPUTE_CONSTANTS", "GRAPHICS_CONSTANTS", "INDEX_BUFFER", "VERTEX_BUFFERS", "TARGETS", "CLEAR_RTV", "CLEAR_DSV",
+    "COPY_TEXTURE",
+];
+
+/// Diagnostics: the calls of each kind translated and the nanoseconds they
+/// took (all threads), by op number; printed per frame by [`op_line`].
+#[cfg(feature = "diagnostics")]
+static OP_STATS: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
+
+/// Diagnostics: the kinds of list calls that took the most of the
+/// translating threads' time, per frame. (How `shadow::exact`'s lock was
+/// found: ExecuteIndirect at 480 us a call on the RTX 5070.)
+#[cfg(feature = "diagnostics")]
+fn op_line(frames: f64) {
+    let mut v: Vec<(String, f64, f64)> = (0..64u64)
+        .filter_map(|op| {
+            let n = OP_STATS[op as usize][0].swap(0, Relaxed);
+            let ns = OP_STATS[op as usize][1].swap(0, Relaxed);
+            (n > 0).then(|| {
+                let name = if (op as usize) < PLAIN_NAMES.len() {
+                    PLAIN_NAMES[op as usize].to_string()
+                } else {
+                    OTHER_NAMES.get((op - Plain::END as u64) as usize).map_or(format!("op{op}"), |n| n.to_string())
+                };
+                (name, n as f64 / frames, ns as f64 / 1e6 / frames)
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let text: Vec<String> = v
+        .iter()
+        .take(12)
+        .map(|(name, n, ms)| format!("{name} {n:.0}x {ms:.1} ms ({:.1} us)", ms * 1000.0 / n.max(1e-9)))
+        .collect();
+    tracing::info!("list calls translated per frame by kind, the costliest (VICTORY_THIN): {}", text.join(", "));
+}
+
+/// Diagnostics: adds the time from its making to its drop to its op's.
+#[cfg(feature = "diagnostics")]
+struct OpTimer(u64, std::time::Instant);
+#[cfg(feature = "diagnostics")]
+impl Drop for OpTimer {
+    fn drop(&mut self) {
+        let slot = &OP_STATS[(self.0 as usize).min(63)];
+        slot[0].fetch_add(1, Relaxed);
+        slot[1].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -708,11 +778,59 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// What kind of call an op of the stream is (for `crate::insight::lists`).
+fn kind(op: u64) -> crate::insight::lists::Kind {
+    use crate::insight::lists::Kind;
+    const fn is(op: u64, plain: Plain) -> bool {
+        op == plain as u64
+    }
+    match op {
+        RESET => Kind::Begin,
+        CLOSE => Kind::Close,
+        UPLOAD => Kind::Upload,
+        BARRIER | BARRIER_GROUPS => Kind::Barriers,
+        VIEWPORTS | SCISSORS | BLEND_FACTOR => Kind::Fixed,
+        HEAPS => Kind::Heaps,
+        COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => Kind::Roots,
+        INDEX_BUFFER | VERTEX_BUFFERS => Kind::Buffers,
+        TARGETS => Kind::Targets,
+        CLEAR_RTV | CLEAR_DSV => Kind::Clears,
+        COPY_TEXTURE => Kind::Copies,
+        op if is(op, Plain::DRAW) => Kind::Draw,
+        op if is(op, Plain::DRAW_INDEXED) => Kind::Indexed,
+        op if is(op, Plain::DISPATCH) || is(op, Plain::DISPATCH_X) => Kind::Dispatch,
+        op if is(op, Plain::DISPATCH_MESH) || is(op, Plain::DISPATCH_MESH_X) => Kind::Mesh,
+        op if is(op, Plain::EXECUTE_INDIRECT) => Kind::Indirect,
+        op if is(op, Plain::COMPUTE_TABLE) || is(op, Plain::GRAPHICS_TABLE) => Kind::Tables,
+        op if is(op, Plain::COMPUTE_CONSTANT)
+            || is(op, Plain::GRAPHICS_CONSTANT)
+            || is(op, Plain::COMPUTE_VIEW)
+            || is(op, Plain::GRAPHICS_VIEW) =>
+        {
+            Kind::Roots
+        }
+        op if is(op, Plain::SET_PIPELINE) => Kind::Pipeline,
+        op if is(op, Plain::TOPOLOGY) || is(op, Plain::STENCIL_REF) || is(op, Plain::DEPTH_BOUNDS) => Kind::Fixed,
+        op if is(op, Plain::COPY_BUFFER)
+            || is(op, Plain::COPY_RESOURCE)
+            || is(op, Plain::COPY_RESOURCE_X)
+            || is(op, Plain::COPY_MEMORY) =>
+        {
+            Kind::Copies
+        }
+        op if is(op, Plain::RESOLVE) => Kind::Resolves,
+        op if is(op, Plain::RESOLVE_QUERIES) => Kind::Queries,
+        op if is(op, Plain::SYNC) => Kind::Barriers,
+        _ => Kind::Values,
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let mut clock = crate::insight::lists::Calls::begin();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -721,98 +839,109 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
+        if skip && op != CLOSE && op != RESET && op != UPLOAD {
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
-                    }
-                }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
-            }
-            CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
-        }
+        let kind = kind(op);
+        clock.before(kind);
+        closed |= call(list, op, w);
+        clock.after(kind, || super::pipeline_set(list));
     }
     (calls, closed)
+}
+
+/// Makes one call of a stream on `list`; whether it closed it.
+fn call(list: This, op: u64, w: &[u64]) -> bool {
+    if op == UPLOAD {
+        // SAFETY: made by `allocate_upload`, named once.
+        let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+        // SAFETY: a list of ours.
+        let uploads = unsafe { &(*list.cast::<List>()).uploads };
+        held(uploads).push(block);
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    let _timed = OpTimer(op, std::time::Instant::now());
+    if run_plain(op, list, w) {
+        return false;
+    }
+    let n = w.first().map_or(0, |&n| n as usize);
+    match op {
+        RESET => {
+            // (Only whether there is an allocator is looked at.)
+            let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+            super::reset(list, allocator, w[0] as This);
+        }
+        CLOSE => {
+            super::close(list);
+            return true;
+        }
+        BARRIER => {
+            super::barrier(list, n as u32, at_or(w, 1));
+        }
+        BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+        VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+        SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+        BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+        HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+        COMPUTE_CONSTANTS => {
+            state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+        }
+        GRAPHICS_CONSTANTS => {
+            state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+        }
+        INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+        VERTEX_BUFFERS => {
+            let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+            state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+        }
+        TARGETS => {
+            let mut handles = [0u64; 8];
+            let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+            for (k, h) in handles.iter_mut().enumerate().take(n) {
+                if w[1] >> k & 1 != 0 {
+                    *h = place(k);
+                }
+            }
+            let depth = if w[2] != 0 { place(n) } else { 0 };
+            state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+        }
+        CLEAR_RTV => {
+            super::clear_rtv(
+                list,
+                w[1..].as_ptr() as u64,
+                at_or(w, 1 + RECORD),
+                n as u32,
+                at(w, 1 + RECORD + 2, n),
+            );
+        }
+        CLEAR_DSV => {
+            super::clear_dsv(
+                list,
+                w[3..].as_ptr() as u64,
+                w[1] as u32,
+                Word::unword(w[2]),
+                (w[1] >> 32) as u8,
+                n as u32,
+                at(w, 3 + RECORD, n),
+            );
+        }
+        COPY_TEXTURE => {
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[1] >> 32) as usize;
+            super::copy_texture_region(
+                list,
+                at_or(w, 2),
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                at_or(w, 2 + step),
+                at(w, 2 + 2 * step, boxed),
+            );
+        }
+        _ => {}
+    }
+    false
 }
 
 /// The table of a list whose calls are written down: that of the others with

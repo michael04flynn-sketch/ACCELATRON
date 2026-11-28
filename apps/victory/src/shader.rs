@@ -39,19 +39,57 @@ impl Source<'_> {
 
 /// The packed records of SGD5 data, and every container stored as is (the
 /// executable keeps some records uncompressed), found by its magic.
+///
+/// A container stored as is ends where its header says (its size at 0x18),
+/// not at the end of the file that carries it: a run hashes and keys exactly
+/// the container the title passes, so with the rest of the file its bytes
+/// would be translated and warmed under keys no run asks for, and
+/// `translate --warm` would never find its hash.
 pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     let mut out: Vec<Source<'_>> = Vec::new();
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
-        });
+    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
+        let tail = &data[offset..];
+        let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
+        let data = tail.get(..size)?;
+        Container::parse(data).ok()?;
+        Some(Source::Raw { offset, data })
+    });
     out.extend(raw);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sources;
+
+    /// A container with no parts: magic, digest, version 1.0, its size (32
+    /// bytes, at 0x18) and its part count.
+    const EMPTY: &[u8] = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+
+    #[test]
+    fn a_container_stored_as_is_ends_where_its_header_says() {
+        let in_exe = [b"MZ".as_slice(), EMPTY, b"what follows in the file"].concat();
+        // The second magic starts a header cut off by the file's end.
+        let cut = [b"PE\0\0header".as_slice(), EMPTY, b"more", &EMPTY[..0x1a]].concat();
+        for (file, label) in [(&in_exe, "@0x2"), (&cut, "@0xa")] {
+            let found = sources(file);
+            assert_eq!(found.len(), 1, "{label}");
+            assert_eq!(found[0].label(), label);
+            // the bytes a run passes, so the same hash and shader cache key
+            assert_eq!(found[0].bytes().unwrap().as_ref(), EMPTY);
+            assert_eq!(blake3::hash(&found[0].bytes().unwrap()), blake3::hash(EMPTY));
+        }
+    }
+
+    #[test]
+    fn a_container_whose_size_runs_past_the_file_is_left_out() {
+        let mut long = EMPTY.to_vec();
+        long[0x18] = 0x40;
+        assert!(sources(&[b"MZ".as_slice(), &long].concat()).is_empty());
+    }
 }
 
 #[derive(Default)]

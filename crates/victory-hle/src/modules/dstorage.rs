@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -629,17 +628,43 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let priority = worker_priority(std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().as_deref());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_PRIORITY)");
     });
     Some(scheduler)
+}
+
+/// The priority of the workers that read and unpack (`VICTORY_DSTORAGE_PRIORITY`,
+/// -2 to 2: lowest to highest; -1, below normal, by default; 0: normal, as
+/// before), from the setting `asked`.
+///
+/// While a scene streams in all of them (one for each logical processor, 16
+/// on the user's PC) unpack at once, beside our list threads and the threads
+/// a frame waits for. Measured in VIctory-NVIDIA (trustno1-coder; timeline
+/// tl5 of 2026-11-27, a crowded cutscene at 62 ms a frame): 16 workers ran
+/// 10 ms a frame each beside 8 list threads of 20 ms, and the threads of the
+/// frame's chain stood woken but not running for 9.5 ms of each frame. Below
+/// normal the workers take the processors nobody of the frame wants; the
+/// process runs above normal (`runtime::ahead_of_other_programs`), so they
+/// still come before other programs' threads. Ours took 0.3 cores on
+/// average on 2026-11-28: what changes is the streaming's peaks.
+fn worker_priority(asked: Option<&str>) -> i32 {
+    asked.and_then(|v| v.trim().parse::<i32>().ok()).map_or(-1, |p| p.clamp(-2, 2))
 }
 
 impl Scheduler {
@@ -785,6 +810,8 @@ fn work(scheduler: &'static Scheduler) {
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        // For the frames' rows (the frame's anatomy of the insight lines).
+        victory_gpu::streamed(u64::from(job.request.destination_size), started.elapsed());
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -1406,21 +1433,25 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let read = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+    let packed = if bc != 0 && options & ZLIB != 0 {
+        let mut packed = scratch::take(request.intermediate_size as usize);
+        let n = inflate(&read, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        Some(packed)
     } else {
-        source
+        None
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+    let source: &[u8] = packed.as_deref().unwrap_or(&read);
+    // BCPack's block records: at most two bytes of them per byte of blocks
+    // (BC6 and BC7: 32 a 16-byte block).
+    let mut records = tables.map(|_| scratch::take(2 * size));
+    into_destination(request, size, |out| match (tables, records.as_mut()) {
+        (Some(tables), Some(records)) => bcpack::decode_with(bc, source, out, tables, records.vec())
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        _ => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1518,18 +1549,160 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// A compressed request's source: in the title's memory, or read from the
+/// file into a buffer of ours.
+enum Source {
+    Memory(&'static [u8]),
+    Read(scratch::Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Memory(bytes) => bytes,
+            Source::Read(buffer) => buffer,
+        }
+    }
+}
+
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Memory(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = scratch::take(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Read(bytes))
+}
+
+/// Buffers the workers use again from one request to the next
+/// (`VICTORY_DSTORAGE_REUSE=0`: a new one for each, as before): a compressed
+/// source read from its file, the stream between zlib and BCPack, BCPack's
+/// block records and the bounce buffer of a page destination. A new buffer
+/// past about half a megabyte comes straight from the system: each of its
+/// 4 KiB pages costs a fault and a zeroing when first written, and the whole
+/// goes back to the system when the request ends. Loading moves hundreds of
+/// megabytes a second through such buffers. At most 16 MiB a buffer and
+/// 64 MiB in all are kept, so that streaming holds little the title could
+/// use.
+mod scratch {
+    use std::sync::{Mutex, OnceLock};
+
+    /// The biggest buffer kept, and all kept together.
+    const KEEP_ONE: usize = 16 << 20;
+    const KEEP_ALL: usize = 64 << 20;
+
+    pub(super) struct Pool {
+        buffers: Vec<Vec<u8>>,
+        /// Their capacities, summed.
+        kept: usize,
+    }
+
+    impl Pool {
+        pub(super) const fn new() -> Pool {
+            Pool { buffers: Vec::new(), kept: 0 }
+        }
+
+        /// The smallest kept buffer that holds `len` bytes, taken out; an
+        /// empty one if none does (a smaller one would be copied as it
+        /// grows).
+        pub(super) fn pick(&mut self, len: usize) -> Vec<u8> {
+            let fits = (self.buffers.iter().enumerate())
+                .filter(|(_, b)| b.capacity() >= len)
+                .min_by_key(|(_, b)| b.capacity())
+                .map(|(i, _)| i);
+            match fits {
+                Some(i) => {
+                    let buffer = self.buffers.swap_remove(i);
+                    self.kept -= buffer.capacity();
+                    buffer
+                }
+                None => Vec::new(),
+            }
+        }
+
+        /// Keeps `buffer` if it is small enough and there is room; gives it
+        /// back otherwise (to be freed outside the lock).
+        pub(super) fn keep(&mut self, buffer: Vec<u8>) -> Option<Vec<u8>> {
+            let size = buffer.capacity();
+            if size == 0 || size > KEEP_ONE || self.kept + size > KEEP_ALL {
+                return Some(buffer);
+            }
+            self.kept += size;
+            self.buffers.push(buffer);
+            None
+        }
+
+        #[cfg(test)]
+        pub(super) fn kept(&self) -> usize {
+            self.kept
+        }
+    }
+
+    static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+    fn pool() -> std::sync::MutexGuard<'static, Pool> {
+        POOL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reuse() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_REUSE").is_none_or(|v| v != "0"))
+    }
+
+    /// `len` bytes to write before reading them; what they hold is whatever
+    /// the buffer's last request left there (zeros in a new one).
+    pub(super) struct Scratch {
+        bytes: Vec<u8>,
+        len: usize,
+    }
+
+    pub(super) fn take(len: usize) -> Scratch {
+        let mut bytes = if reuse() { pool().pick(len) } else { Vec::new() };
+        if bytes.len() < len {
+            bytes.resize(len, 0);
+        }
+        Scratch { bytes, len }
+    }
+
+    impl Scratch {
+        /// Keeps the first `len` bytes.
+        pub(super) fn truncate(&mut self, len: usize) {
+            self.len = self.len.min(len);
+        }
+
+        /// The whole buffer, for a user that sizes it itself.
+        pub(super) fn vec(&mut self) -> &mut Vec<u8> {
+            &mut self.bytes
+        }
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            &self.bytes[..self.len.min(self.bytes.len())]
+        }
+    }
+
+    impl std::ops::DerefMut for Scratch {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            let len = self.len.min(self.bytes.len());
+            &mut self.bytes[..len]
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if reuse() {
+                let bytes = std::mem::take(&mut self.bytes);
+                let refused = pool().keep(bytes);
+                drop(refused);
+            }
+        }
+    }
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1655,7 +1828,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
+    let mut data = scratch::take(len);
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -1763,6 +1936,16 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workers_run_below_normal_unless_asked() {
+        use super::worker_priority;
+        assert_eq!(worker_priority(None), -1);
+        assert_eq!(worker_priority(Some("0")), 0);
+        assert_eq!(worker_priority(Some(" 2 ")), 2);
+        assert_eq!(worker_priority(Some("-9")), -2);
+        assert_eq!(worker_priority(Some("high")), -1);
+    }
+
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
@@ -1772,6 +1955,41 @@ mod tests {
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
         method(unsafe { &*object.cast::<Object>() }, slot)
+    }
+
+    #[test]
+    fn the_pool_hands_out_the_smallest_buffer_that_fits() {
+        let mut pool = scratch::Pool::new();
+        for size in [4 << 20, 1 << 20, 2 << 20] {
+            assert!(pool.keep(Vec::with_capacity(size)).is_none());
+        }
+        assert!(pool.pick(1_500_000).capacity() >= 2 << 20);
+        assert!(pool.pick(1_500_000).capacity() >= 4 << 20);
+        // None left that holds it: a new one, not a smaller one to grow.
+        assert_eq!(pool.pick(1_500_000).capacity(), 0);
+        assert_eq!(pool.kept(), 1 << 20);
+    }
+
+    #[test]
+    fn the_pool_keeps_at_most_16_mib_a_buffer_and_64_mib_in_all() {
+        let mut pool = scratch::Pool::new();
+        assert!(pool.keep(Vec::with_capacity(17 << 20)).is_some());
+        for _ in 0..4 {
+            assert!(pool.keep(Vec::with_capacity(16 << 20)).is_none());
+        }
+        assert!(pool.keep(Vec::with_capacity(1 << 20)).is_some());
+        assert!(pool.kept() <= 64 << 20);
+    }
+
+    #[test]
+    fn a_reused_buffer_has_the_length_asked_for() {
+        let big = scratch::take(3 << 20);
+        assert_eq!(big.len(), 3 << 20);
+        drop(big);
+        let mut small = scratch::take(1000);
+        assert_eq!(small.len(), 1000);
+        small.truncate(10);
+        assert_eq!(small.len(), 10);
     }
 
     fn factory() -> *mut c_void {

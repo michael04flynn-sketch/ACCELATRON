@@ -24,6 +24,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
+/// The root SRV `t<SLOT_TABLE_STRIDES>` in [`ROOT_CBV_SPACE`]: the same
+/// buffer as [`SLOT_STRIDES`], for a shader that reads only the format kind
+/// ([`VIEW_INTEGER`], [`VIEW_SIGNED`]) of views its descriptor tables name,
+/// at the heap slot the table's user-data offset gives (the title's slot for
+/// a table in place, the dynamic one for a table made afresh). Those views
+/// are made for the draw already, so the host binds the buffer without
+/// readying the buffer views of the whole heap, as [`SLOT_STRIDES`] asks.
+/// (From VIctory-NVIDIA; `VICTORY_TABLE_VIEW_KINDS`.)
+pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -43,6 +52,23 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
 pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// The view map ([`view_map`]): where it begins in the [`SLOT_STRIDES`]
+/// buffer (bytes), after the strides and the addresses, read through
+/// [`SLOT_TABLE_STRIDES`] (or [`SLOT_STRIDES`] where the program has that
+/// already), which binds the same buffer without asking the host to ready the
+/// buffer views of the whole heap. One dword per page of
+/// 2^[`VIEW_MAP_SHIFT`] title slots, [`VIEW_MAP_PAGES`] of them: the host
+/// slot of the page's first slot, or the heap's null slot ([`view_heap_limit`])
+/// for a page with no host slots.
+pub const VIEW_MAP: u32 = SLOT_STRIDES_BYTES;
+/// Bits of a title slot below its page of the view map: pages of 1,024
+/// slots, so that most of the title's tables (a few to a few hundred slots)
+/// lie in one page and stay one run of host slots.
+pub const VIEW_MAP_SHIFT: u32 = 10;
+/// Pages of the view map: those of every slot the strides cover.
+pub const VIEW_MAP_PAGES: u32 = SLOT_STRIDES_COUNT >> VIEW_MAP_SHIFT;
+/// Bytes of the view map.
+pub const VIEW_MAP_BYTES: u32 = VIEW_MAP_PAGES * 4;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -130,11 +156,19 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// First group in X for the second execution of a wide indirect dispatch.
+pub const USER_GROUP_BASE: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// 16-bit types are used; with [`NATIVE_LOW_PRECISION`], as native
+    /// 16-bit ones (SM 6.2), not minimum precision.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -192,6 +226,70 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A second null slot, below the host's dynamic slots, for views a program picks from the heap
+/// by an index it computes (0: none; such views clamp to [`VIEW_LIMIT`] alone). On a host heap
+/// smaller than the title's (NVIDIA: 1,000,000 views, the retail heap 1,245,184) the host's
+/// dynamic slots, where it makes tables afresh, take the title slots past those it keeps in
+/// place up to [`VIEW_LIMIT`]. Such an index names a title slot, never a table of the host's:
+/// clamped to [`VIEW_LIMIT`] alone, a title slot from 737,855 on read whatever view a draw's
+/// table made afresh had put there. Tables, whose slots the host gives them, keep
+/// [`VIEW_LIMIT`].
+static VIEW_PICK_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`VIEW_PICK_LIMIT`]: `null_slot` is the host's null slot below its dynamic slots.
+pub fn set_view_pick_limit(null_slot: u32) {
+    VIEW_PICK_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`view_pick_limit`], for its thread only.
+    pub(super) static TEST_VIEW_PICK_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VIEW_PICK_LIMIT`]: the null slot shaders translated now clamp the indices of views they
+/// pick from the heap to (0: none).
+pub fn view_pick_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_VIEW_PICK_LIMIT.get() {
+        return limit;
+    }
+    VIEW_PICK_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The view map (`VICTORY_VIEW_MAP` of the host): on a host heap smaller than
+/// the title's (NVIDIA: 1,000,000 views at most, the retail heap 1,245,184),
+/// the title slots past those the host keeps in place get host slots of their
+/// own by pages, where there is room, and a view a program picks from the
+/// heap by an index it computes is read at the host slot the map gives:
+/// `map[slot >> VIEW_MAP_SHIFT] + (slot & (2^VIEW_MAP_SHIFT - 1))`, one load
+/// from the [`VIEW_MAP`] dwords (pages with no host slots give the heap's null
+/// slot). Its stride and title address are read at that host slot too. In
+/// place of [`VIEW_PICK_LIMIT`]. Tables keep their own path: the host gives
+/// their user-data offsets as host slots.
+static VIEW_MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`VIEW_MAPPED`].
+pub fn set_view_map(on: bool) {
+    VIEW_MAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`view_map`], for its thread only.
+    pub(super) static TEST_VIEW_MAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VIEW_MAPPED`]: whether shaders translated now read the views they
+/// pick from the heap through the view map.
+pub fn view_map() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VIEW_MAP.get() {
+        return on;
+    }
+    VIEW_MAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -619,9 +717,14 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Native 16-bit types (`half` arithmetic, module notes "16-bit
+        // floats") are declared exactly where live code still has them:
+        // flags, the SFI0 bit and the module's data layout.
+        let native16;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
+            native16 = used.native16;
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
@@ -635,7 +738,12 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        } else {
+            native16 = self.m.usage().native16;
         }
+        let low = flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.flags = if native16 { self.flags | low } else { self.flags & !low };
+        self.m.native16 = native16;
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
@@ -979,6 +1087,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;

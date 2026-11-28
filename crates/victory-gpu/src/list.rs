@@ -160,6 +160,19 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// The title pipeline a list has set (0: none), for the slowest calls of
+/// the insight lines (`crate::insight::lists`): its state is not counted as
+/// a call recorded, as [`with_state`] counts it.
+#[cfg(windows)]
+pub(crate) fn pipeline_set(this: This) -> usize {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    state.try_lock().map_or(0, |s| s.pipeline_set())
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -177,14 +190,19 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU. Each ask is
+/// counted as a call recorded into it (`crate::host::HostList::recorded_call`).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let host = unsafe { (*this.cast::<List>()).host.as_ref() };
+    if let Some(host) = host {
+        host.recorded_call();
+    }
+    host
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -822,6 +840,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    let _step = crate::insight::lists::step(crate::insight::lists::Step::States);
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
@@ -1443,9 +1462,12 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    // (Nothing to copy: no barriers recorded, the list's refreshes kept, as
+    // for `buffer_copy`.)
+    if len != 0
         && dst != 0
         && src != 0
+        && let Some(list) = host_list(this)
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
@@ -1909,6 +1931,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if !ran {
+                crate::insight::drops::dropped(s.pipeline_set(), None, true);
+            }
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -1917,6 +1942,13 @@ extern "system" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+        #[cfg(windows)]
+        with_state(this, |_, s| {
+            use crate::insight::drops::Why;
+            let in_buffers = address.is_some() && (count.is_null() || counter.is_some());
+            let why = if in_buffers { Why::Signature } else { Why::Arguments };
+            crate::insight::drops::dropped(s.pipeline_set(), Some(why), true);
+        });
     }
     if ran {
         return;
@@ -2011,6 +2043,10 @@ impl ValueWait {
         {
             return true;
         }
+        // (A value a copy the card owns holds would be older here:
+        // `VICTORY_CARD_OWNED` gives it back.)
+        #[cfg(windows)]
+        crate::shadow::step_reads(self.address as usize, bytes);
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {

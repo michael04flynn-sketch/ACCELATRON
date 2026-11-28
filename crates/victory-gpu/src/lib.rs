@@ -33,6 +33,8 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
+mod census;
+#[cfg(windows)]
 mod cores;
 pub mod descriptor;
 pub mod device;
@@ -44,6 +46,9 @@ pub mod external;
 pub mod fg;
 pub mod fence;
 pub mod frame;
+mod insight;
+#[cfg(windows)]
+mod frames;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -69,6 +74,8 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+#[cfg(windows)]
+mod pieces;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -102,6 +109,11 @@ mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod telemetry;
+/// The title runs in this process: measure it (`VICTORY_TELEMETRY`).
+#[cfg(windows)]
+pub use telemetry::enable as enable_telemetry;
+#[cfg(windows)]
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
@@ -133,11 +145,26 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// A DirectStorage request was done: `bytes` delivered, in `took` of one of
+/// its workers (for the frames' rows, `frames`).
+#[cfg(windows)]
+pub fn streamed(bytes: u64, took: std::time::Duration) {
+    frames::streamed(bytes, took);
+}
+/// The title read a pad with a stick held: the frame's row says so (`frames`).
+#[cfg(windows)]
+pub fn steered() {
+    frames::steered();
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    kernel_reading, kernel_will_write, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
 };
+#[cfg(windows)]
+pub use census::{title_code, title_memory_asked};

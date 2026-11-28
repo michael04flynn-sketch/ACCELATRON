@@ -119,6 +119,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
+    // To be made zero by the drawing queue ahead of the next submission
+    // (`crate::pool::to_clear`): a copy here might run before that and be
+    // cleared. The list uploads it, after the clear.
+    if crate::pool::clear_waits(&copy.texture) {
+        crate::pool::CLEARS[3].fetch_add(1, Relaxed);
+        return turned_down();
+    }
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
         return turned_down();
     }
@@ -291,6 +298,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
+        job.copy.note_uploaded();
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
@@ -356,7 +364,9 @@ mod tests {
         let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
         crate::resource::want_level(texture, 0);
         let copy = crate::resource::host_copy(texture).unwrap();
-        if !crate::pool::fresh(&copy.texture) {
+        // (A piece that held another texture before is cleared by the drawing queue first, and a texture waiting
+        // for that is not filled ahead: which piece the pool gives depends on what ran before in this process.)
+        if !crate::pool::fresh(&copy.texture) || crate::pool::clear_waits(&copy.texture) {
             return;
         }
         assert!(!there(texture));

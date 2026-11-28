@@ -59,6 +59,10 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    // The list of static samplers lies beside the pipeline library, which
+    // the tools that make pipelines (`victory warm`) do not name.
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -125,12 +129,34 @@ fn build() -> [u8; 32] {
             "VICTORY_NO_GETDIMS",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // How descriptors are traced through joins, and spilled lanes
+            // restored (victory-shader's `resource`).
+            "VICTORY_TRACE_GUARDS",
+            "VICTORY_RESTORED_LANES",
+            // Whether a form of 64-lane waves goes to a host of 32-lane
+            // waves (victory-shader's `emit`).
+            "VICTORY_WAVE64_TO_DRIVER",
+            // How console threads go to host waves in groups of several.
+            "VICTORY_THREAD_TICKET",
+            // Whether 16-bit typed accesses through table views read the
+            // views' format kinds (victory-shader's `integer_view`).
+            "VICTORY_TABLE_VIEW_KINDS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
+            bytes.push(0);
+        }
+        // So is whether pixel programs keep the console's early depth test
+        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
+        // translations cached without it are still served without it.
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
@@ -147,6 +173,21 @@ fn build() -> [u8; 32] {
     hash.update(fixed);
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
+    }
+    // The null slot of views picked by index below the dynamic slots
+    // (`VICTORY_VIEW_PICK_NULL`). Only when there is one, so the
+    // translations cached without it keep their key.
+    let pick = victory_shader::emit::view_pick_limit();
+    if pick != 0 {
+        hash.update(b"VICTORY_VIEW_PICK_NULL");
+        hash.update(&pick.to_le_bytes());
+    }
+    // The view map in its place (`VICTORY_VIEW_MAP`), with where it lies and
+    // its pages' size. Likewise only when on.
+    if victory_shader::emit::view_map() {
+        hash.update(b"VICTORY_VIEW_MAP");
+        hash.update(&victory_shader::emit::VIEW_MAP.to_le_bytes());
+        hash.update(&victory_shader::emit::VIEW_MAP_SHIFT.to_le_bytes());
     }
     *hash.finalize().as_bytes()
 }

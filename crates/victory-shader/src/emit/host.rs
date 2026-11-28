@@ -167,6 +167,22 @@ fn an_explicit_adapter_matches_an_index_or_name() {
     assert!(!adapter_matches("", 0, integrated));
 }
 
+/// Whether `device` runs native 16-bit operations (D3D12 OPTIONS4
+/// `Native16BitShaderOpsSupported`).
+pub fn native16(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: the query writes the structure of the given size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok()
+        && options.Native16BitShaderOpsSupported.as_bool()
+}
+
 impl Host {
     /// The preferred hardware adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
@@ -233,6 +249,29 @@ impl Host {
             && waves.WaveLaneCountMax == 64
             && adapter_desc(&self.device).is_ok_and(|desc| desc.VendorId == 0x1002);
         Some((waves.WaveLaneCountMax, rdna))
+    }
+
+    /// Whether the adapter runs 32-lane waves. A pipeline that declares
+    /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
+    /// (GCN cards such as Polaris).
+    pub fn runs_wave32(&self) -> bool {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a feature structure of the requested type and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }
+        .is_ok_and(|()| (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32))
+    }
+
+    /// Whether this device runs native 16-bit operations (D3D12
+    /// `Native16BitShaderOpsSupported`, SM 6.2 and up, which the device
+    /// already has): what [`super::set_host_native16`] takes.
+    pub fn native16(&self) -> bool {
+        native16(&self.device)
     }
 
     /// The root signature translated shaders expect: user data per stage
@@ -1401,6 +1440,13 @@ pub enum View<'a> {
     UintTextureUav(u32, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
     HalfUav(u32),
+    /// A typed buffer UAV filled with `data`, in `format` of `elem_bytes`
+    /// bytes an element.
+    TypedUav {
+        data: &'a [u32],
+        format: DXGI_FORMAT,
+        elem_bytes: u32,
+    },
     /// A constant buffer of these dwords.
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
@@ -1440,6 +1486,18 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_timed(root, pso, d, 1).map(|(out, _)| out)
+    }
+
+    /// [`Self::dispatch`] `times` times over, back to back, with the GPU
+    /// time between the first and the last in seconds (timestamps).
+    pub fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        times: u32,
+    ) -> Result<(Vec<Vec<u32>>, f64), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1676,6 +1734,45 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
+                    View::TypedUav {
+                        data,
+                        format,
+                        elem_bytes,
+                    } => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(up);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: (bytes / u64::from(elem_bytes)) as u32,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb));
+                    }
                     View::TextureUav(w, h) => {
                         let t = make(
                             D3D12_HEAP_TYPE_DEFAULT,
@@ -1806,7 +1903,30 @@ impl Host {
                 }
             }
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            let queries: ID3D12QueryHeap = {
+                let mut q: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut q,
+                )
+                .map_err(err)?;
+                q.ok_or("no query heap")?
+            };
+            let stamps = make(
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer(16, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for _ in 0..times {
+                list.Dispatch(x, y, z);
+            }
+            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps, 0);
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1859,8 +1979,13 @@ impl Host {
                 rb.Unmap(0, None);
                 out.push(words);
             }
+            let mut p = std::ptr::null_mut();
+            stamps.Map(0, None, Some(&mut p)).map_err(err)?;
+            let [t0, t1] = p.cast::<[u64; 2]>().read();
+            stamps.Unmap(0, None);
+            let hz = queue.GetTimestampFrequency().map_err(err)?;
             drop(keep);
-            Ok(out)
+            Ok((out, t1.saturating_sub(t0) as f64 / hz as f64))
         }
     }
 }

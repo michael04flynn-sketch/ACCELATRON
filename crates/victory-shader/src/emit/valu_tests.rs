@@ -223,6 +223,7 @@ fn run_cases_on(
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let mut no_wave32 = false;
     for &(label, warp) in devices {
         let host = match Host::new(warp) {
             Ok(host) => host,
@@ -231,9 +232,16 @@ fn run_cases_on(
                 continue;
             }
         };
-        let (root, pso) = host
-            .compute_pipeline(shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(p) => p,
+            // A 64-lane-only host refuses a pipeline that declares WaveSize(32).
+            Err(e) if !host.runs_wave32() => {
+                eprintln!("{label}: no 32-lane waves, compute_pipeline skipped ({e})");
+                no_wave32 = true;
+                continue;
+            }
+            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
         for (i, &inputs) in cases.iter().enumerate() {
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
@@ -258,6 +266,10 @@ fn run_cases_on(
             check(label, i, inputs, out[0][0]);
         }
         ran += 1;
+    }
+    if ran == 0 && no_wave32 {
+        // The pipeline needs 32-lane waves, which this host does not run.
+        return;
     }
     if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
         // A case for the hardware adapter alone, on a machine without one.
@@ -2106,8 +2118,9 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(p) => p,
-            // WARP does not support fixed WaveSize(32) on SM 6.6.
-            Err(e) if warp => {
+            // WARP does not support fixed WaveSize(32) on SM 6.6, nor does a
+            // 64-lane-only host.
+            Err(e) if warp || !host.runs_wave32() => {
                 eprintln!("{label}: compute_pipeline skipped ({e})");
                 continue;
             }
@@ -2230,4 +2243,296 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
+}
+
+/// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen` (bit 7 of `op` in bit 25).
+const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [
+        0x38 << 26 | (op as u32) << 18 | 1 << 13,
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset` (soffset = null).
+const fn s_load_dwordx4_at(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        125 << 25 | (byte_offset & 0x1F_FFFF),
+    ]
+}
+
+/// A 4-thread compute shader (thread index in `v0`) whose descriptors are
+/// those of one `RootType::Table` at `s4` (slot 0), as `compute_graph_ops`
+/// and `ped_standard_head_cs` have theirs. After VIctory-NVIDIA's test.
+fn build_table_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
+    let mut words = vec![s_mov_b32(5, 0x80)]; // s5 = 0
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+            threads: [4, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        let ours = copy[4..20].to_vec();
+        v.validate(&mut copy).expect("DXIL validation failed");
+        assert_eq!(copy[4..20], ours[..], "container hash mismatch");
+    }
+    shader
+}
+
+/// `buffer_load_format_d16_xyzw` from table entry 0 and
+/// `buffer_store_format_d16_xyzw` of what it read to entry 1, thread `i` at
+/// element `i`; the loaded dwords also go raw to entry 2 (8 bytes a thread).
+fn table_d16_roundtrip_cs() -> HostShader {
+    let mut body = Vec::new();
+    body.extend_from_slice(&s_load_dwordx4_at(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_at(12, 4, 32));
+    body.extend_from_slice(&s_load_dwordx4_at(16, 4, 64));
+    // buffer_load_format_d16_xyzw v[2:3], v0, s[8:11], 0 idxen
+    body.extend_from_slice(&mubuf_idxen(0x83, 2, 0, 8));
+    // buffer_store_format_d16_xyzw v[2:3], v0, s[12:15], 0 idxen
+    body.extend_from_slice(&mubuf_idxen(0x87, 2, 0, 12));
+    body.push(0x3408_0083); // v_lshlrev_b32 v4, 3, v0
+    // buffer_store_dwordx2 v[2:3], v4, s[16:19], 0 offen
+    body.extend_from_slice(&[
+        0x38 << 26 | 0x1D << 18 | 1 << 12,
+        0x80 << 24 | (16u32 >> 2) << 16 | (2u32 << 8) | 4u32,
+    ]);
+    let used = (0..3u32)
+        .map(|k| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: k,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        })
+        .collect();
+    build_table_cs(&body, used)
+}
+
+/// Runs [`table_d16_roundtrip_cs`] over `input` in views of `format` (word
+/// `word` in the table of strides) from heap slot `base` on: the dwords
+/// stored through entry 1 and those loaded (entry 2). `None`: no such device.
+fn run_table_d16(
+    shader: &HostShader,
+    warp: bool,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    word: u32,
+    input: &[u32; 8],
+    base: u32,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let host = Host::new(warp).ok()?;
+    let (root, pso) = host
+        .compute_pipeline(shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
+    let zeros = [0u32; 8];
+    // Views before the table's (a table made afresh lies anywhere in the heap).
+    let mut views: Vec<View> = (0..base).map(|_| View::RawUav(1)).collect();
+    let mut strides = vec![0u32; base as usize];
+    views.push(View::TypedUav { data: input, format, elem_bytes: 8 });
+    views.push(View::TypedUav { data: &zeros, format, elem_bytes: 8 });
+    views.push(View::RawUav(8));
+    strides.extend([word, word, 1]);
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        assert_eq!((u.root, u.slot), (RootType::Table, 0), "unexpected user data");
+        ud[u.index as usize] = base * 32;
+    }
+    let mut roots = vec![(0, Root::Constants(ud))];
+    if !shader.root_srvs.is_empty() {
+        roots.push((1, Root::View { srv: true, data: strides }));
+    }
+    let d = Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] };
+    let out = host.dispatch(&root, &pso, &d).unwrap_or_else(|e| panic!("dispatch: {e}"));
+    let at = base as usize;
+    Some((out[at + 1].clone(), out[at + 2].clone()))
+}
+
+/// The face network (`compute_graph_ops`: lip-sync and the wrapped submesh
+/// solver) keeps 16-bit integers in `R16G16B16A16_UINT` views of its tables
+/// and moves them with `buffer_load_format_d16_xyzw` and
+/// `buffer_store_format_d16_xyzw`. With `VICTORY_TABLE_VIEW_KINDS` the
+/// program reads the table views' kinds from `SLOT_TABLE_STRIDES` (not
+/// `SLOT_STRIDES`, which would ask the host to ready the whole heap), and
+/// the bits of UINT, SINT and FLOAT views come back bit for bit, on the
+/// hardware adapter and WARP, at heap slot 0 and at slot 3 (a table made
+/// afresh in dynamic slots). After VIctory-NVIDIA's
+/// `typed_d16_table_uav_roundtrip_uint_sint_and_float`.
+#[test]
+fn typed_d16_table_views_pass_integer_bits() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R16G16B16A16_UINT,
+    };
+    lower::TEST_TABLE_VIEW_KINDS.set(Some(true));
+    let shader = table_d16_roundtrip_cs();
+    lower::TEST_TABLE_VIEW_KINDS.set(Some(false));
+    let before = table_d16_roundtrip_cs();
+    lower::TEST_TABLE_VIEW_KINDS.set(None);
+    assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES), "{:?}", shader.root_srvs);
+    assert!(!shader.root_srvs.contains(&super::SLOT_STRIDES), "no pass over the heap asked for");
+    assert!(before.root_srvs.is_empty(), "{:?}", before.root_srvs);
+    assert_ne!(shader.dxil, before.dxil);
+
+    // f16 subnormal 0x0001, -0.0, 1.0, -1.0, a NaN, 0xFFFF and other bits.
+    let uint_bits = [
+        0x3C00_0001, 0x7E00_BC00, 0xFFFF_8000, 0xABCD_1234, 0x0002_0000, 0x7BFF_FBFF, 0xDEAD_BEEF,
+        0xCAFE_BABE,
+    ];
+    let sint_bits = [
+        0xFFFF_8000, 0x7FFF_0001, 0xC000_0000, 0x8001_7FFE, 0xFFFF_FFFF, 0x0000_0000, 0xFEDC_BA98,
+        0x7654_3210,
+    ];
+    // Finite halves, which pass through f32 unchanged.
+    let float_bits = [
+        0x4000_3C00, 0x3800_BC00, 0xC200_3400, 0x4500_0000, 0x3E00_BE00, 0x4400_C400, 0x3C00_0000,
+        0x4200_C000,
+    ];
+    let int = super::VIEW_INTEGER;
+    let signed = int | super::VIEW_SIGNED;
+    let cases = [
+        ("R16G16B16A16_UINT", DXGI_FORMAT_R16G16B16A16_UINT, 8 | int, &uint_bits, 0),
+        ("R16G16B16A16_UINT at 3", DXGI_FORMAT_R16G16B16A16_UINT, 8 | int, &uint_bits, 3),
+        ("R16G16B16A16_SINT", DXGI_FORMAT_R16G16B16A16_SINT, 8 | signed, &sint_bits, 0),
+        ("R16G16B16A16_FLOAT", DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &float_bits, 0),
+    ];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        for &(label, format, word, input, base) in &cases {
+            let Some((stored, loaded)) = run_table_d16(&shader, warp, format, word, input, base) else {
+                eprintln!("no SM 6.6 {backend} device; skipped");
+                break;
+            };
+            assert_eq!(loaded, input, "{backend} {label}: buffer_load_format_d16_xyzw");
+            assert_eq!(stored, input, "{backend} {label}: buffer_store_format_d16_xyzw");
+            ran += 1;
+        }
+        // Without the switch, as before: the integers taken for halves.
+        let (_, format, word, _, _) = cases[0];
+        if let Some((stored, _)) = run_table_d16(&before, warp, format, word, &uint_bits, 0) {
+            let changed = stored.iter().zip(&uint_bits).filter(|(a, b)| a != b).count();
+            eprintln!("{backend}, VICTORY_TABLE_VIEW_KINDS=0: {changed} of 8 UINT dwords changed by the round trip");
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 device");
+}
+
+/// Typed loads that are not `_d16` (`buffer_load_format_x`, as
+/// `CS_BlendshapeTranslationsHSSGraphOutputExtract` reads `R16_UINT` and the
+/// skinning programs their bone indices) are not touched by
+/// `VICTORY_TABLE_VIEW_KINDS` (no `SLOT_TABLE_STRIDES`, the same DXIL) and
+/// give the integers' bits. After VIctory-NVIDIA's
+/// `typed_non_d16_table_load_preserves_integer_bits`.
+#[test]
+fn typed_table_loads_not_d16_keep_their_integer_bits() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+    let mut body = Vec::new();
+    body.extend_from_slice(&s_load_dwordx4_at(8, 4, 0)); // entry 0: the typed SRV
+    body.extend_from_slice(&s_load_dwordx4_at(12, 4, 32)); // entry 1: a raw UAV
+    body.extend_from_slice(&mubuf_idxen(0x00, 2, 0, 8)); // buffer_load_format_x v2, v0, s[8:11]
+    body.push(0x3408_0082); // v_lshlrev_b32 v4, 2, v0
+    // buffer_store_dword v2, v4, s[12:15], 0 offen
+    body.extend_from_slice(&[
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (12u32 >> 2) << 16 | (2u32 << 8) | 4u32,
+    ]);
+    let entry = |kind, k: u32| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: k * 8,
+        lower_bound: k,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    };
+    let used = || vec![entry(ResourceType::Srv, 0), entry(ResourceType::Uav, 1)];
+    lower::TEST_TABLE_VIEW_KINDS.set(Some(true));
+    let shader = build_table_cs(&body, used());
+    lower::TEST_TABLE_VIEW_KINDS.set(Some(false));
+    let before = build_table_cs(&body, used());
+    lower::TEST_TABLE_VIEW_KINDS.set(None);
+    assert!(shader.root_srvs.is_empty(), "{:?}", shader.root_srvs);
+    assert_eq!(shader.dxil, before.dxil);
+
+    let r16 = [0x3C00_0001u32, 0xFFFF_BC00];
+    let r32 = [0xDEAD_BEEFu32, 0x0000_0001, 0x8000_0000, 0x7FFF_FFFF];
+    let cases: [(&str, _, u32, &[u32], [u32; 4]); 3] = [
+        ("R16_UINT", DXGI_FORMAT_R16_UINT, 2, &r16, [0x0001, 0x3C00, 0xBC00, 0xFFFF]),
+        ("R16_SINT", DXGI_FORMAT_R16_SINT, 2, &r16, [0x0001, 0x3C00, 0xFFFF_BC00, 0xFFFF_FFFF]),
+        ("R32_UINT", DXGI_FORMAT_R32_UINT, 4, &r32, r32),
+    ];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {backend} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{backend}: compute_pipeline: {e}"));
+        for &(label, format, bytes, input, want) in &cases {
+            let views = [
+                View::Buffer { data: input, stride: super::host::Stride::Format(format, bytes) },
+                View::RawUav(4),
+            ];
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let d = Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &[], groups: [1, 1, 1] };
+            let out = host
+                .dispatch(&root, &pso, &d)
+                .unwrap_or_else(|e| panic!("{backend} {label}: dispatch: {e}"));
+            assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device");
 }

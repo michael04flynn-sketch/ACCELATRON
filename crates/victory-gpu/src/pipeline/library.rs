@@ -59,6 +59,8 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    // (The list of static samplers lies beside it.)
+    super::samplers::use_folder(dir.clone());
     let _ = DIR.set(dir);
 }
 
@@ -72,6 +74,13 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Microseconds spent in the library's loads that found the pipeline, and
+/// in the driver's compiles (for the telemetry: what one of each costs).
+pub(crate) static LOAD_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAKE_US: AtomicU64 = AtomicU64::new(0);
+/// Of [`MADE`], those made outside the library for their static samplers
+/// ([`with_static_samplers`]).
+pub(crate) static MADE_FOR_SAMPLERS: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -255,55 +264,83 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Whether the pipeline this thread makes has static samplers
-    /// ([`with_static_samplers`]).
+    /// Whether the pipeline this thread makes has static samplers and goes
+    /// past the library ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The name of the list of static samplers the process follows, when
+    /// the pipeline this thread makes has static samplers and is kept in the
+    /// library by that list ([`ordered_kept`]): part of its name there.
+    static ORDERED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The pipelines this thread makes while the guard lives have static
-/// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+/// samplers (`samplers`): they are made by the driver, never loaded from or
+/// stored in the library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1` (from
+/// VIctory-NVIDIA, trustno1-coder; their default).
 ///
-/// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
-/// table of its own and puts their places in that table into the compiled
-/// pipeline. A pipeline loaded from the library in another process keeps the
-/// places of the process that stored it; where that process made other
-/// static samplers first, they are other samplers. Measured
-/// (`examples/lut3d_probe.rs`): a pipeline whose root signature has a point,
-/// a linear and a trilinear sampler, stored, then loaded in a process that
-/// made ten other static samplers before its own, sampled a 3D table
-/// through the linear one unfiltered (every result a table entry); made in
-/// that process instead, filtered. In the title, PS_CompositeNMB loaded so
-/// read its colour-grading tables unfiltered: posterized light in steps of
-/// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
-/// run, the image was smooth). Every loaded pipeline with static samplers
-/// may read through another one's: other filters, address modes, levels
-/// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
+/// Why: NVIDIA's driver keeps static samplers in a table of its own and puts
+/// their places in that table into the compiled pipeline. One loaded from the
+/// library in another process keeps the places of the process that stored
+/// it; where that process had made other static samplers first, they are
+/// other samplers. Measured in VIctory-NVIDIA (RTX 4070 SUPER, its
+/// `examples/lut3d_probe.rs`): a pipeline whose root signature has a point, a
+/// linear and a trilinear sampler, stored, then loaded in a process that made
+/// ten other static samplers before its own, read a 3D table through the
+/// linear one unfiltered; made in that process, filtered. In the title,
+/// `PS_CompositeNMB` loaded so read its colour-grading tables unfiltered:
+/// posterized light in steps of 0.44 stops with green and magenta fringes
+/// (their runs of 2026-11-26; made in the run, the image was smooth). Any
+/// loaded pipeline with static samplers may read through other ones: other
+/// filters, address modes, levels and comparisons (shadows), changing from
+/// run to run with the order pipelines are made in (which the loading bar,
+/// `super::preload`, changes again). Our tester's run loaded 2,159 pipelines
+/// from the library.
+/// shortcut: they are compiled in every run, counted in [`MADE`],
+/// [`MAKE_US`] and [`MADE_FOR_SAMPLERS`] (with `VICTORY_PRELOAD=1` mostly in
+/// the loading bar). Made in the order of the cache's list
+/// (`super::samplers`, on by default) the driver's own cache finds them
+/// again; with [`ordered_kept`] the library keeps them too, named by that
+/// list.
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+    let old_way = static_samplers_kept();
+    let by_order = (samplers && !old_way && ordered_kept()).then(super::samplers::ordered).flatten();
+    let past = samplers && !old_way && by_order.is_none();
+    StaticSamplers(STATIC_SAMPLERS.replace(past), ORDERED.replace(by_order))
 }
 
-/// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+/// While it lives, the pipelines this thread makes go past the library if
+/// they have static samplers, or are kept there by the list of them
+/// ([`with_static_samplers`]); the settings before it come back when it is
+/// dropped.
+pub(crate) struct StaticSamplers(bool, Option<String>);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
+        ORDERED.replace(self.1.take());
     }
+}
+
+/// `VICTORY_LIBRARY_ORDERED_SAMPLERS=1` (off by default): pipelines with
+/// static samplers are loaded from and stored in the library while this
+/// process has made every static sampler in the order of the cache's list
+/// (`super::samplers::ordered`), named with the list's name, so a pipeline
+/// stored under one list is never loaded under another. A sampler's place in
+/// the driver's table is then its line in the list in every such process.
+/// Off: what it would save beside the driver's cache, which finds them again
+/// in that order anyway, is small (some milliseconds a pipeline), and a
+/// pipeline that samples through other samplers is not seen at once; to be
+/// checked in the game first (the colour grading of `PS_CompositeNMB`).
+fn ordered_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_ORDERED_SAMPLERS").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
 /// loaded from and stored in the library too, as before.
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1"))
 }
 
 /// Names the pipeline this thread makes next.
@@ -573,10 +610,20 @@ pub(crate) fn pipeline(
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         create()
     };
+    // (Kept by the list of static samplers: named with the list's name.)
+    let by_order = ORDERED.with(|o| o.borrow().clone()).map(|list| format!("{name}.s{list}"));
+    let name = by_order.as_deref().unwrap_or(name);
     let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    let samplers = STATIC_SAMPLERS.get();
+    let Some(library) = (!samplers).then(library).flatten() else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        if samplers {
+            MADE_FOR_SAMPLERS.fetch_add(1, Ordering::Relaxed);
+        }
+        let began = std::time::Instant::now();
+        let made = create();
+        MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return made;
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -593,6 +640,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -602,10 +650,13 @@ pub(crate) fn pipeline(
         Err(e) => e,
     };
     // Compiled outside any lock: compiles take up to seconds.
+    let compiling = std::time::Instant::now();
     let pso = {
         let _call = call("make", name);
-        create()?
+        create()
     };
+    MAKE_US.fetch_add(compiling.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let pso = pso?;
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
@@ -616,15 +667,63 @@ pub(crate) fn pipeline(
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
+    // A save holds the library for its whole serialise (seconds for the
+    // 1.35 GB of run 60), and the draw waiting for this pipeline waited for
+    // it too. Now the pipeline is handed out at once and stored after the
+    // save (from 101Leafy/victory-leafy 20ac0cc0f). `VICTORY_STORE_LATER=0`:
+    // the worker waits for the save, as before.
+    let stores = if store_later_on() {
+        match library.saving.try_read() {
+            Ok(stores) => stores,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                LATER.lock().unwrap_or_else(|e| e.into_inner()).push(Later(wide, pso.clone()));
+                STORED_LATER.fetch_add(1, Ordering::Relaxed);
+                return Ok(pso);
+            }
+        }
+    } else {
+        library.saving.read().unwrap_or_else(|e| e.into_inner())
+    };
     storing.next("pipeline: store a PSO in the driver library");
+    store(library, &wide, &pso);
+    store_later(library);
+    drop(stores);
+    Ok(pso)
+}
+
+/// Whether a pipeline made during a save is stored after it
+/// ([`pipeline`]); on by default, `VICTORY_STORE_LATER=0` waits for the save.
+fn store_later_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+/// A pipeline made while a save held the library, stored by the next store
+/// or save.
+struct Later(HSTRING, ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded; the name is plain memory.
+unsafe impl Send for Later {}
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+/// Pipelines stored after a save instead of waiting for it.
+static STORED_LATER: AtomicU64 = AtomicU64::new(0);
+
+/// Stores `pso` under `name`; the caller holds `saving` to read.
+fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(pso)
+}
+
+/// Stores the pipelines a save held up; the caller holds `saving` to read.
+fn store_later(library: &Library) {
+    let later = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for Later(name, pso) in &later {
+        store(library, name, pso);
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -646,6 +745,11 @@ pub(crate) fn save(now: bool) {
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    // What an earlier save held up goes into this one.
+    {
+        let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+        store_later(library);
+    }
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -704,6 +808,7 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            stored_later = STORED_LATER.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -818,6 +923,11 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
+/// The keys of the title pipelines requested in earlier runs (the early list).
+pub(super) fn early_keys() -> HashSet<String> {
+    used().clone().unwrap_or_default()
+}
+
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
 ///
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
@@ -856,23 +966,35 @@ mod tests {
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
     }
 
-    /// A pipeline with static samplers is made, not looked up in the library
-    /// (with or without a host); the guard gives the setting back.
+    /// A pipeline with static samplers is made, not looked up in the library,
+    /// and counted as made; the guard gives the setting back. Without it, a
+    /// library there is asked.
     #[test]
     fn pipelines_with_static_samplers_skip_the_library() {
+        if static_samplers_kept() {
+            return;
+        }
         let looked = std::cell::Cell::new(false);
+        let made = std::cell::Cell::new(false);
         {
             let _guard = with_static_samplers(true);
-            let made = pipeline(
+            let before = (MADE.load(Ordering::Relaxed), MADE_FOR_SAMPLERS.load(Ordering::Relaxed));
+            let pso = pipeline(
                 "with static samplers",
                 |_, _| {
                     looked.set(true);
                     Err(windows::core::Error::empty())
                 },
-                || Err(windows::core::Error::empty()),
+                || {
+                    made.set(true);
+                    Err(windows::core::Error::empty())
+                },
             );
-            assert!(made.is_err());
+            assert!(pso.is_err());
             assert!(!looked.get(), "the library was asked");
+            assert!(made.get());
+            assert!(MADE.load(Ordering::Relaxed) > before.0);
+            assert!(MADE_FOR_SAMPLERS.load(Ordering::Relaxed) > before.1);
             {
                 let _inner = with_static_samplers(false);
                 assert!(!STATIC_SAMPLERS.get());
@@ -880,6 +1002,17 @@ mod tests {
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+        if library().is_some() {
+            let _ = pipeline(
+                "without static samplers",
+                |_, _| {
+                    looked.set(true);
+                    Err(windows::core::Error::empty())
+                },
+                || Err(windows::core::Error::empty()),
+            );
+            assert!(looked.get(), "the library was not asked");
+        }
     }
 
     #[test]

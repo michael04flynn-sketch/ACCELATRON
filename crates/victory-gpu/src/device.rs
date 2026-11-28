@@ -346,14 +346,72 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// `len` bytes of title memory at `at`; `None` if a page of them is not
+/// there. Read with `host::read_into`, which fails instead of faulting: the
+/// addresses come out of descriptions whose layout is not documented, and a
+/// wrong one must fail the call, not the title's thread.
+fn title_bytes(at: usize, len: usize) -> Option<Vec<u8>> {
+    if at == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    #[cfg(windows)]
+    let there = crate::host::read_into(at as *const u8, &mut bytes);
+    #[cfg(not(windows))]
+    let there = {
+        // SAFETY: no title runs here; tests pass memory of their own.
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), len) };
+        true
+    };
+    there.then_some(bytes)
+}
+
+/// A pipeline creation call of method `slot` fails: `out` is null, as the
+/// title expects of a failure. Returns how many calls of that method have
+/// failed so far.
+fn no_pipeline(slot: usize, out: *mut This) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    if !out.is_null() {
+        // SAFETY: the title's out pointer (a local of its own).
+        unsafe { *out = std::ptr::null() };
+    }
+    CALLS[usize::from(slot == 0x218)].fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Whether a method's `calls`-th failure gets a line in the log: the first
+/// four, then every power of two.
+fn logged(calls: u32) -> bool {
+    calls <= 4 || calls.is_power_of_two()
+}
+
+/// Sixteen 64-bit words of a pipeline description, and of what its first
+/// word points at, for the log (neither pointer is known to be mapped).
+fn description_words(desc: *const u8) -> (Option<Vec<u64>>, Option<Vec<u64>>) {
+    let words = |at: usize| -> Option<Vec<u64>> {
+        let bytes = title_bytes(at, 128)?;
+        Some(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|w| u64::from_le_bytes(*w))
+                .collect(),
+        )
+    };
+    let description = words(desc as usize);
+    let first = description.as_ref().and_then(|w| words(w[0] as usize));
+    (description, first)
+}
+
+/// Device method 0x1c8. The title calls it (title+0x2477578) as `(this,
+/// description, interface id, out)`, asks for `ID3D12PipelineState`, and on
+/// success keeps the object `out` names and draws with it; on failure it
+/// goes without that pipeline, silently. What the description holds is not
+/// known: the call fails as it always did, with `out` null, and the first
+/// ones log the description's words and what its first word points at, so
+/// that the method can be written (as 0x218 was from such lines:
+/// [`create_compute_from_pieces`]).
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -362,32 +420,15 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
-    if !out.is_null() {
-        // SAFETY: the title's out pointer (a local of its own).
-        unsafe { *out = std::ptr::null() };
-    }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+    let calls = no_pipeline(SLOT, out);
+    // Which programs the title goes without, by name (`crate::insight`),
+    // and what it asked for, in the pipeline catalog (`crate::pieces`).
+    #[cfg(windows)]
+    crate::insight::drops::unmade(SLOT, desc as usize);
+    #[cfg(windows)]
+    crate::pieces::refused(SLOT as u16, desc as usize, "refused");
+    if logged(calls) {
+        let (description, first) = description_words(desc);
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -397,6 +438,282 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// The kinds of an `FSPX` blob's pieces, as
+/// `victory_shader::native::fspx_program` reads them.
+const FSPX_REGISTERS: u32 = 0;
+const FSPX_PIPELINE: u32 = 1;
+const FSPX_CODE: u32 = 6;
+const FSPX_PROGRAM: u32 = 7;
+/// What a compute program's pipeline registers take: thread-group size,
+/// flags, `COMPUTE_PGM_RSRC1` and `COMPUTE_PGM_RSRC2` end there.
+const COMPUTE_REGISTERS: usize = 0x1c;
+/// The program metadata's header, and where in it the code's dwords are
+/// counted.
+const PROGRAM_HEADER: usize = 0x18;
+const PROGRAM_CODE_DWORDS: usize = 8;
+/// The most that is read of a piece: a size past these is taken for
+/// something other than a size.
+const MAX_METADATA: usize = 1 << 20;
+const MAX_CODE: usize = 16 << 20;
+
+/// `pieces` (kind, bytes) as an `FSPX` blob: the name, version 1, the count
+/// of pieces and the blob's size; an entry of 16 bytes for each (kind,
+/// offset, size, 0); then the pieces, each from a multiple of four bytes.
+pub(crate) fn fspx(pieces: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut at = 0x10 + 0x10 * pieces.len();
+    let mut blob = b"FSPX".to_vec();
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&(pieces.len() as u32).to_le_bytes());
+    // The size, once it is known.
+    blob.extend_from_slice(&[0; 4]);
+    for &(kind, bytes) in pieces {
+        for word in [kind, at as u32, bytes.len() as u32, 0] {
+            blob.extend_from_slice(&word.to_le_bytes());
+        }
+        at += bytes.len().next_multiple_of(4);
+    }
+    for &(_, bytes) in pieces {
+        blob.extend_from_slice(bytes);
+        blob.resize(blob.len().next_multiple_of(4), 0);
+    }
+    let size = (blob.len() as u32).to_le_bytes();
+    blob[12..16].copy_from_slice(&size);
+    blob
+}
+
+/// A shader container with `fspx` as its one part, `ACCC`: the form in
+/// which such a program reaches the other compute pipeline methods. The
+/// digest stays zero: a container's is its compiler's, and the pieces carry
+/// none.
+fn accc_container(fspx: &[u8]) -> Vec<u8> {
+    // The header, then one part offset; the part's name and size before it.
+    let part = 0x20 + 4;
+    let total = part + 8 + fspx.len();
+    let mut container = Vec::with_capacity(total);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&[0; 16]);
+    // Version 1.0.
+    container.extend_from_slice(&[1, 0, 0, 0]);
+    for word in [total as u32, 1, part as u32] {
+        container.extend_from_slice(&word.to_le_bytes());
+    }
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    container.extend_from_slice(fspx);
+    container
+}
+
+/// What device method 0x218 is called with ([`create_compute_from_pieces`]
+/// has the layout): its root signature, and its four pieces put together as
+/// a shader container; or why they are not a compute program.
+fn compute_pieces(desc: *const u8) -> Result<(This, Vec<u8>), String> {
+    // The root signature, then an address and a size for each piece.
+    let head = title_bytes(desc as usize, 8 * 9).ok_or("the description cannot be read")?;
+    let words: Vec<usize> = head
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|w| u64::from_le_bytes(*w) as usize)
+        .collect();
+    let piece = |n: usize| (words[1 + 2 * n], words[2 + 2 * n]);
+    let (registers, pipeline_meta, code, program_meta) = (piece(0), piece(1), piece(2), piece(3));
+    if registers.1 != COMPUTE_REGISTERS {
+        return Err(format!(
+            "{:#x} bytes of pipeline registers, where a compute program has {COMPUTE_REGISTERS:#x}",
+            registers.1
+        ));
+    }
+    if !(PROGRAM_HEADER..=MAX_METADATA).contains(&program_meta.1) || pipeline_meta.1 > MAX_METADATA
+    {
+        return Err(format!(
+            "metadata of {:#x} and {:#x} bytes",
+            pipeline_meta.1, program_meta.1
+        ));
+    }
+    let read = |(at, size): (usize, usize), what: &str| {
+        title_bytes(at, size).ok_or_else(|| format!("the {what} cannot be read"))
+    };
+    let registers = read(registers, "pipeline registers")?;
+    let program_meta = read(program_meta, "program metadata")?;
+    // The metadata counts the code's dwords. What the description gives the
+    // code beyond them is padding (its sizes are multiples of 64 bytes).
+    let mut dwords = [0; 4];
+    dwords.copy_from_slice(&program_meta[PROGRAM_CODE_DWORDS..PROGRAM_CODE_DWORDS + 4]);
+    let dwords = u32::from_le_bytes(dwords) as usize;
+    if dwords == 0 || 4 * dwords > code.1.min(MAX_CODE) {
+        return Err(format!(
+            "{dwords:#x} dwords of code by the program metadata, {:#x} bytes by the description",
+            code.1
+        ));
+    }
+    let code = read((code.0, 4 * dwords), "code")?;
+    // The pipeline metadata is not read by the translator; a program
+    // without one is as good.
+    let pipeline_meta = match pipeline_meta.1 {
+        0 => Vec::new(),
+        _ => read(pipeline_meta, "pipeline metadata")?,
+    };
+    let pieces: Vec<(u32, &[u8])> = [
+        (FSPX_REGISTERS, registers.as_slice()),
+        (FSPX_PIPELINE, pipeline_meta.as_slice()),
+        (FSPX_CODE, code.as_slice()),
+        (FSPX_PROGRAM, program_meta.as_slice()),
+    ]
+    .into_iter()
+    .filter(|(_, bytes)| !bytes.is_empty())
+    .collect();
+    let blob = fspx(&pieces);
+    // Taken only if it reads as the program it is thought to be.
+    let program = victory_shader::native::fspx_program(&blob)
+        .map_err(|e| format!("the pieces are not a compute program ({e})"))?;
+    tracing::debug!(
+        code = program.code.len(),
+        views = program.used.len(),
+        wave64 = program.wave64,
+        "a compute program from its pieces"
+    );
+    Ok((words[0] as This, accc_container(&blob)))
+}
+
+/// `VICTORY_PRECOMPILED_COMPUTE=1`: device method 0x218 makes pipelines of
+/// the pieces it is given ([`make_from_pieces`]). Off by default. The
+/// callers other forks found are the AMD upscaler's (project-flamingo,
+/// victory-leafy, which decline them too), and the upscaler's translated
+/// console passes were measured slow on NVIDIA cards (ProjectReCity: 254 ms
+/// of card time a frame on an RTX 3060 Ti), while the title's own fallback
+/// was faster (flamingo: 2 fps more). Declined, the title takes that
+/// fallback.
+fn compute_pieces_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRECOMPILED_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+/// The first bytes of piece `n` of a description, as hex, for the log;
+/// empty if they cannot be read.
+fn piece_head(words: Option<&[u64]>, n: usize) -> String {
+    let Some(words) = words else {
+        return String::new();
+    };
+    let (at, size) = (words[1 + 2 * n] as usize, words[2 + 2 * n] as usize);
+    title_bytes(at, size.clamp(1, 64))
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A compute description as far as [`pipeline::create_compute`] reads it
+/// (PC's): the root signature, then the shader container.
+#[repr(C)]
+struct ComputeDesc {
+    root: This,
+    container: *const u8,
+    size: usize,
+}
+const _: () = assert!(size_of::<ComputeDesc>() == size_of::<pipeline::ComputeHead>());
+
+/// Device method 0x218. The title calls it (title+0x24800d5) as `(this,
+/// description, interface id, out)`, asks for `ID3D12PipelineState`, and on
+/// success keeps the object `out` names and draws with it; on failure it
+/// goes without that pipeline, silently.
+///
+/// The description is not PC's. After the root signature it has four
+/// pieces of one compute program, each an address and a size, where PC's
+/// has a shader container (read off the words the first failing calls
+/// logged: four descriptions, a run of 2026-11-26):
+///
+/// ```text
+/// +0x00 the root signature
+/// +0x08 pipeline registers: 0x1c B
+/// +0x18 pipeline metadata: 0x14 B
+/// +0x28 code: 0x180 to 0x2c0 B, in memory of its own aligned to 256 B
+/// +0x38 program metadata: 0x18 B and 8 to 14 records of 32 B
+/// +0x48 two addresses and a 64-bit word, other ones for each pipeline
+/// ```
+///
+/// Those are the pieces of an `ACCC` part's `FSPX` blob, its kinds 0, 1, 6
+/// and 7 in that order (`victory_shader::native::fspx_program`): a program
+/// another compiler made, which reaches the other compute methods whole, in
+/// a container. So the pieces are put together as such a container, and the
+/// pipeline is made of it as of any other ([`pipeline::create_compute`]):
+/// shared by content, translated on first use.
+///
+/// Other forks read the same layout: project-flamingo names the method
+/// `DeserializeComputePipelineStateX`, victory-leafy builds the pipelines
+/// behind `VICTORY_LOOSE_PIPELINES=1`.
+///
+/// By default the call is declined, as before it was written: the title
+/// then takes its own fallback ([`compute_pieces_on`] says why). Once, the
+/// log says so at info level, where it used to warn at every call.
+extern "system" fn create_compute_from_pieces(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if compute_pieces_on() {
+        return make_from_pieces(this, desc, iid, out);
+    }
+    no_pipeline(0x218, out);
+    #[cfg(windows)]
+    crate::pieces::refused(0x218, desc as usize, "declined");
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            "device method 0x218 (precompiled compute programs, the AMD upscaler's): declined, so the title takes its own fallback; VICTORY_PRECOMPILED_COMPUTE=1 builds them"
+        );
+    }
+    E_NOTIMPL
+}
+
+/// Device method 0x218 with `VICTORY_PRECOMPILED_COMPUTE=1`: a compute
+/// pipeline made of the pieces ([`create_compute_from_pieces`] has the
+/// layout).
+///
+/// shortcut: only the sizes of the pieces were seen, not what they hold.
+/// They are taken if they read as such a program (`fspx_program` parses
+/// them: the code's size by the metadata, records of known kinds); what
+/// does not fails as the method always did, and the first such calls log
+/// why, with the first bytes of each piece. The words from +0x48 on are
+/// not read.
+fn make_from_pieces(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    let (root, container) = match compute_pieces(desc) {
+        Ok(found) => found,
+        Err(why) => {
+            let calls = no_pipeline(0x218, out);
+            #[cfg(windows)]
+            crate::pieces::refused(0x218, desc as usize, "pieces-not-understood");
+            if logged(calls) {
+                let (description, first) = description_words(desc);
+                let head = |n: usize| piece_head(description.as_deref(), n);
+                tracing::warn!(
+                    slot = format_args!("0x218"),
+                    calls,
+                    why = %why,
+                    description = format_args!("{description:x?}"),
+                    first_points_at = format_args!("{first:x?}"),
+                    registers = %head(0),
+                    pipeline = %head(1),
+                    code = %head(2),
+                    program = %head(3),
+                    "the pieces of a compute program that are not understood: the title goes without this pipeline"
+                );
+            }
+            return E_NOTIMPL;
+        }
+    };
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("compute pipelines from the pieces of programs (device method 0x218)");
+    }
+    let whole = ComputeDesc {
+        root,
+        container: container.as_ptr(),
+        size: container.len(),
+    };
+    pipeline::create_compute_from_pieces(this, (&raw const whole).cast(), iid, out)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -452,7 +769,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = create_compute_from_pieces as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -597,5 +914,159 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    /// The four pieces of a compute program as method 0x218 gets them:
+    /// pipeline registers (8x8x1 threads, waves of 32 lanes, 5 user SGPRs),
+    /// pipeline metadata, three instructions padded to 64 bytes, and program
+    /// metadata that counts them and has two records: a view the code reads
+    /// (a shader resource in a table, root parameter 1) and the closing hash.
+    fn program_pieces() -> [Vec<u8>; 4] {
+        let mut registers = vec![0u8; 0x1c];
+        for (at, half) in [(0x0c, 8u16), (0x0e, 8), (0x10, 1), (0x12, 1 << 4)] {
+            registers[at..at + 2].copy_from_slice(&half.to_le_bytes());
+        }
+        registers[0x18..].copy_from_slice(&(5u32 << 1).to_le_bytes());
+        // s_nop, s_nop, s_endpgm.
+        let mut code: Vec<u8> = [0xbf80_0000u32, 0xbf80_0000, 0xbf81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        code.resize(0x40, 0);
+        let mut program = vec![0u8; 0x18 + 2 * 32];
+        let size = program.len() as u32;
+        let mut put =
+            |at: usize, bytes: &[u8]| program[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &0x403u32.to_le_bytes());
+        put(4, &(size - 0x14).to_le_bytes());
+        put(8, &3u32.to_le_bytes());
+        put(20, &[0x40, 2, 1, 0]);
+        // The view: tag, type and root type, table offset, register t4, a
+        // 2D view; 8 dwords, user-data dword 2, root parameter 1.
+        put(0x18, &0x41u32.to_le_bytes());
+        put(0x1c, &[0, 3, 0, 0]);
+        put(0x24, &4u32.to_le_bytes());
+        put(0x28, &4u32.to_le_bytes());
+        put(0x2c, &[8, 2, 1, 0]);
+        put(0x30, &u32::MAX.to_le_bytes());
+        put(0x38, &0x43u32.to_le_bytes());
+        [registers, vec![7u8; 0x14], code, program]
+    }
+
+    /// What the title passes method 0x218 for `pieces`: no root signature
+    /// (none is read), each piece's address and size, and words of its own.
+    fn pieces_description(pieces: &[Vec<u8>; 4]) -> [usize; 16] {
+        let mut words = [0usize; 16];
+        for (n, piece) in pieces.iter().enumerate() {
+            words[1 + 2 * n] = piece.as_ptr() as usize;
+            words[2 + 2 * n] = piece.len();
+        }
+        words
+    }
+
+    #[test]
+    fn pieces_of_a_compute_program_become_a_container() {
+        use victory_shader::native::{ComputeIo, StageIo};
+        use victory_shader::{Container, FourCC, HwStage};
+        let mut pieces = program_pieces();
+        let description = pieces_description(&pieces);
+        let (root, container) = compute_pieces(description.as_ptr().cast()).unwrap();
+        assert!(root.is_null());
+        let c = Container::parse(&container).unwrap();
+        let part = c.part(FourCC::ACCC).unwrap();
+        let programs = victory_shader::native_programs(part.data).unwrap();
+        assert_eq!(programs.len(), 1);
+        let p = &programs[0];
+        assert_eq!((p.stage, p.wave64, p.vgprs), (HwStage::Cs, false, 8));
+        // The code as the metadata counts it, without the padding.
+        assert_eq!(p.code, pieces[2][..12]);
+        assert_eq!(
+            p.io,
+            StageIo::Cs(ComputeIo {
+                rsrc2: 10,
+                threads: [8, 8, 1]
+            })
+        );
+        assert_eq!((p.used.len(), p.layout.len()), (1, 1));
+        assert_eq!((p.used[0].lower_bound, p.used[0].slot), (4, 1));
+
+        // More code by the metadata than the description has, and registers
+        // that are not a compute program's: no container.
+        pieces[3][8] = 0x11;
+        let description = pieces_description(&pieces);
+        assert!(compute_pieces(description.as_ptr().cast()).is_err());
+        pieces[3][8] = 3;
+        pieces[0].push(0);
+        let description = pieces_description(&pieces);
+        assert!(compute_pieces(description.as_ptr().cast()).is_err());
+        assert!(compute_pieces(std::ptr::null()).is_err());
+    }
+
+    /// ID3D12PipelineState, as the title asks.
+    const PIPELINE_STATE: Iid = guid(
+        0x765a30f3,
+        0xf624,
+        0x4c6f,
+        [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+    );
+
+    #[test]
+    fn method_0x218_declines_by_default() {
+        type Create = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        if compute_pieces_on() {
+            return; // turned on here (VICTORY_PRECOMPILED_COMPUTE=1)
+        }
+        let device = device();
+        let pieces = program_pieces();
+        let description = pieces_description(&pieces);
+        let mut none = device;
+        let create = slot::<Create>(device, 0x218);
+        assert_eq!(
+            create(
+                device,
+                description.as_ptr().cast(),
+                &PIPELINE_STATE,
+                &mut none
+            ),
+            E_NOTIMPL
+        );
+        assert!(none.is_null());
+    }
+
+    #[test]
+    fn method_0x218_makes_a_pipeline_of_the_pieces_of_a_compute_program() {
+        let pipeline_state = PIPELINE_STATE;
+        let device = device();
+        let create = make_from_pieces;
+        let mut pieces = program_pieces();
+        let description = pieces_description(&pieces);
+        let mut made = std::ptr::null();
+        assert_eq!(
+            create(
+                device,
+                description.as_ptr().cast(),
+                &pipeline_state,
+                &mut made
+            ),
+            S_OK
+        );
+        assert!(!made.is_null());
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(made, 0x10)(made), 0);
+
+        // A record of a kind that is not known: the call fails as the method
+        // always did, with no object.
+        pieces[3][0x38] = 0x7f;
+        let description = pieces_description(&pieces);
+        let mut none = device;
+        assert_eq!(
+            create(
+                device,
+                description.as_ptr().cast(),
+                &pipeline_state,
+                &mut none
+            ),
+            E_NOTIMPL
+        );
+        assert!(none.is_null());
     }
 }

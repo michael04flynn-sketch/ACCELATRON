@@ -53,23 +53,80 @@ pub(crate) fn note(kind: Kind, since: u64) {
 /// which level.
 static PARTLY: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
 
+/// How often [`PARTLY`] changed (counted under its lock): what a thread
+/// remembers of it ([`SEEN`]) is of the count it saw.
+static PARTLY_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// By texture: whether [`PARTLY`] held it when this thread last looked,
+    /// and [`PARTLY_CHANGED`] then.
+    ///
+    /// Every placed texture a draw's tables name came here, from every list
+    /// thread, through the one lock of [`PARTLY`]: for a count that changes
+    /// once a texture (`crate::resource::quick_lookups`).
+    static SEEN: std::cell::RefCell<crate::resource::Remembered<(bool, u64)>> = std::cell::RefCell::new(Default::default());
+}
+
 /// A view of placed texture `texture` from level `first` is made.
 pub(crate) fn viewed(texture: usize, first: u32) {
-    let mut partly = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+    viewed_in(texture, first, crate::resource::quick_lookups());
+}
+
+/// [`viewed`], what this thread saw before asked first if `quick`.
+pub(crate) fn viewed_in(texture: usize, first: u32, quick: bool) {
+    // Nothing would change: the texture is held as partly viewed and is
+    // viewed so again, or it is not and is viewed whole.
+    if quick
+        && SEEN.with(|s| {
+            s.borrow().get(&(texture as u64)).is_some_and(|&(held, at)| {
+                held == (first != 0) && at == PARTLY_CHANGED.load(std::sync::atomic::Ordering::Acquire)
+            })
+        })
+    {
+        return;
+    }
+    let mut partly = crate::insight::lists::held(&PARTLY, crate::insight::lists::Lock::Partly);
     let partly = partly.get_or_insert_with(std::collections::HashMap::new);
-    if first == 0 {
-        if let Some(since) = partly.remove(&texture) {
+    let changed = if first == 0 {
+        let since = partly.remove(&texture);
+        if let Some(since) = since {
             note(Kind::Full, since);
         }
-    } else if partly.len() < 1 << 20 {
-        partly.entry(texture).or_insert_with(crate::host::now_ms);
+        since.is_some()
+    } else if partly.len() < 1 << 20 && !partly.contains_key(&texture) {
+        partly.insert(texture, crate::host::now_ms());
+        true
+    } else {
+        false
+    };
+    let at = if changed {
+        PARTLY_CHANGED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    } else {
+        PARTLY_CHANGED.load(std::sync::atomic::Ordering::Acquire)
+    };
+    if quick {
+        let held = partly.contains_key(&texture);
+        SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() >= crate::resource::REMEMBERED_MOST {
+                s.clear();
+            }
+            s.insert(texture as u64, (held, at));
+        });
     }
 }
 
 /// Texture `texture`'s larger levels were copied from the store (the list
 /// that did it has been sent): shown whole from now on.
 pub(crate) fn whole(texture: usize) {
-    let since = PARTLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| p.remove(&texture));
+    let since = {
+        let mut partly = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+        let since = partly.as_mut().and_then(|p| p.remove(&texture));
+        if since.is_some() {
+            PARTLY_CHANGED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        since
+    };
     if let Some(since) = since {
         note(Kind::Full, since);
     }
@@ -77,8 +134,10 @@ pub(crate) fn whole(texture: usize) {
 
 /// A texture is let go: no longer waited for.
 pub(crate) fn gone(texture: usize) {
-    if let Some(partly) = PARTLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        partly.remove(&texture);
+    if let Some(partly) = PARTLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && partly.remove(&texture).is_some()
+    {
+        PARTLY_CHANGED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -131,6 +190,35 @@ pub(crate) fn line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a thread saw of the textures viewed from a smaller level holds
+    /// until the table changes: one viewed so is in it, viewed whole it
+    /// leaves, and another thread's change is seen.
+    #[test]
+    fn what_a_thread_saw_holds_until_a_change() {
+        // An address no texture has.
+        let t = 0x7ff1_2345_6780usize;
+        let held = || PARTLY.lock().unwrap().as_ref().is_some_and(|p| p.contains_key(&t));
+        viewed_in(t, 3, true);
+        assert!(held());
+        viewed_in(t, 2, true);
+        assert!(held());
+        std::thread::spawn(move || whole(t)).join().unwrap();
+        assert!(!held());
+        viewed_in(t, 3, true);
+        assert!(held());
+        viewed_in(t, 0, true);
+        assert!(!held());
+        viewed_in(t, 0, true);
+        assert!(!held());
+        viewed_in(t, 1, true);
+        assert!(held());
+        gone(t);
+        assert!(!held());
+        viewed_in(t, 4, true);
+        assert!(held());
+        gone(t);
+    }
 
     #[test]
     fn shares_by_bucket() {

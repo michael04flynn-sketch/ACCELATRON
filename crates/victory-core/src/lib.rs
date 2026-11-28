@@ -4,10 +4,13 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`settings`]: the switches of the config file's `[settings]`, put into
+//!   the environment and checked.
 
 pub mod config;
 pub mod logging;
 pub mod policy;
+pub mod settings;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

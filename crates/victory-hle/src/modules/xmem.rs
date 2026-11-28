@@ -92,6 +92,7 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    let asked_kind = kind;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -179,6 +180,17 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // What the memory census names the block by (`VICTORY_MEMORY_CENSUS`).
+    if !at.is_null() {
+        victory_gpu::title_memory_asked(at as usize, size, asked_kind, flags, asked, placeholder);
+    }
+    // Write-combined (the console's 0x400 protection bit, which the host's
+    // protection drops): memory the title's CPU writes and does not read.
+    // The GPU side may leave what shaders write there on the card
+    // (`VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -537,6 +549,47 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+
+/// The numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]): 120 GiB of pages given out since the start, which a long
+/// session that streams pages in and out reaches. Past it a number came back
+/// as another page's.
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last ones given while they fit the title's 21 bits (as before), then
+    /// the lowest run of `n` numbers no page has. `None` if there is none.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        if let Some(end) = self.next_page.checked_add(len).filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static AGAIN: std::sync::Once = std::sync::Once::new();
+        AGAIN.call_once(|| tracing::info!("page numbers reached the title's 21 bits: numbers of pages freed are given again"));
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(&used, len)
+    }
+}
+
+/// The lowest number from [`FIRST_PAGE`] where `len` numbers (a multiple
+/// of [`FRAMES`]) below [`PAGE_LIMIT`] are all outside `used` (sorted).
+fn free_run(used: &[usize], len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for &at in used.iter().chain([PAGE_LIMIT].iter()) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -623,8 +676,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -691,8 +744,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        tracing::warn!(n, "XMemAllocatePhysicalPages: no page numbers left that the title's 21 bits hold");
+        // SAFETY: checked non-null. The section goes with `section`.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -2555,6 +2613,30 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn page_numbers_of_pages_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        // The last numbers that fit, as before; then the lowest free run.
+        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.take(usize::MAX), None);
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        assert_eq!(free_run(&[f(0), f(1), f(3)], FRAMES), Some(f(2)));
+        assert_eq!(free_run(&[f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
+        assert_eq!(free_run(&[], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run(&[f(0)], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run(&[], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        // Every number given survives the title's `>> 4`, 21 bits, `<< 4`.
+        let last = free_run(&[PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!(((last >> 4) & 0x1f_ffff) << 4, last);
+        let top = PAGE_LIMIT - FRAMES;
+        assert_eq!(((top >> 4) & 0x1f_ffff) << 4, top);
     }
 
     #[test]

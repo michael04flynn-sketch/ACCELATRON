@@ -24,11 +24,21 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// The title's images' code, for the memory census (`VICTORY_MEMORY_CENSUS`).
+#[cfg(windows)]
+pub use victory_gpu::title_code;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+/// The title runs in this process: its telemetry starts with the host device.
+#[cfg(windows)]
+pub use victory_gpu::enable_telemetry;
+/// The pipelines earlier runs drew with, made before the title starts
+/// (`VICTORY_PRELOAD=1`), for the launcher's loading bar.
+#[cfg(windows)]
+pub use victory_gpu::pipeline::preload as preload_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;

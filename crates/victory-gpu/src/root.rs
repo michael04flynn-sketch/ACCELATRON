@@ -78,6 +78,45 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
     })
 }
 
+/// The host's serializer refused a description the title made for the
+/// console's, whose serializer takes it (a flag the host runtime does not
+/// know: Windows 10's in-box runtime refuses the directly indexed heap
+/// flags, #168). The title then has a failure and no blob, which its code
+/// may not check, so the refusal is logged with the host's reason.
+fn note_refusal(hr: HRESULT, flags: u32, error: *mut *mut c_void) {
+    if hr >= 0 {
+        return;
+    }
+    // SAFETY: `error` is the title's out pointer, nulled before the host's
+    // call; the host put its blob there or left it null.
+    let blob = (!error.is_null())
+        .then(|| unsafe { *error })
+        .filter(|b| !b.is_null());
+    #[cfg(windows)]
+    let why = blob.and_then(|b| {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::Interface;
+        // SAFETY: the host's blob, alive until the title releases it.
+        unsafe { ID3DBlob::from_raw_borrowed(&b) }.map(crate::pipeline::host::blob_text)
+    });
+    #[cfg(not(windows))]
+    let why = blob.map(|_| String::new());
+    tracing::warn!(
+        hr = format_args!("{hr:#x}"),
+        flags = format_args!("{flags:#x}"),
+        why = why.as_deref().unwrap_or(""),
+        "host refused the title's root signature"
+    );
+}
+
+/// Nulls the title's error out pointer, so a refusal's blob is the host's.
+fn clear(error: *mut *mut c_void) {
+    if !error.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *error = std::ptr::null_mut() };
+    }
+}
+
 fn without_console_flags(desc: Desc) -> Desc {
     if desc.flags & CONSOLE_FLAGS != 0 {
         tracing::debug!(
@@ -107,15 +146,13 @@ pub extern "system" fn serialize(
         tracing::warn!("no host d3d12.dll to serialize root signatures");
         return E_NOTIMPL;
     };
+    let desc = without_console_flags(desc);
+    clear(error);
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe {
-        std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
-            version,
-            blob,
-            error,
-        )
-    }
+    let hr =
+        unsafe { std::mem::transmute::<usize, Serialize>(address)(&desc, version, blob, error) };
+    note_refusal(hr, desc.flags, error);
+    hr
 }
 
 /// `d3d12_xs!D3D12SerializeVersionedRootSignature`.
@@ -137,8 +174,12 @@ pub extern "system" fn serialize_versioned(
         desc: without_console_flags(desc.desc),
         ..desc
     };
+    clear(error);
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    let hr =
+        unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
+    note_refusal(hr, desc.desc.flags, error);
+    hr
 }
 
 type Deserialize =
@@ -174,6 +215,29 @@ struct RootSignature {
     object: Object,
     /// The serialized form, kept for translating pipelines later.
     blob: Vec<u8>,
+    /// The first 8 bytes of the blob's BLAKE3, by which the pipeline
+    /// catalog names it (`crate::pipeline::catalog`).
+    hash: u64,
+}
+
+/// A root signature's hash and size, if `this` is one of ours; `None` for
+/// null or anything else. Its first word is read through `host::read_into`
+/// first: nothing else of ours reads a pipeline description's root
+/// signature, and device method 0x1c8's first word comes out of a layout
+/// that is not known, so a wrong pointer must fail, not the thread.
+#[cfg(windows)]
+pub(crate) fn digest(this: This) -> Option<(u64, usize)> {
+    if this.is_null() {
+        return None;
+    }
+    let ours = FUNCTIONS.0.as_ptr() as usize;
+    let mut first = [0u8; 8];
+    if !crate::host::read_into(this.cast(), &mut first) || usize::from_le_bytes(first) != ours {
+        return None;
+    }
+    // SAFETY: one of ours, by its table.
+    let root = unsafe { &*this.cast::<RootSignature>() };
+    Some((root.hash, root.blob.len()))
 }
 
 /// Device method.
@@ -191,9 +255,11 @@ pub(crate) extern "system" fn create(
     // SAFETY: the title passes `size` bytes.
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
     tracing::debug!(size, "root signature");
+    let hash = u64::from_le_bytes(blake3::hash(&blob).as_bytes()[..8].try_into().unwrap_or_default());
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
         blob,
+        hash,
     });
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
@@ -511,6 +577,43 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
     }
 
+    /// A flag the host runtime does not know: the title gets the host's
+    /// failure, no blob and the host's reason, as from Windows 10's in-box
+    /// runtime for the directly indexed heap flags (#168).
+    #[cfg(windows)]
+    #[test]
+    fn host_refusals_reach_the_title() {
+        use crate::object::E_INVALIDARG;
+        let desc = VersionedDesc {
+            version: 2,
+            desc: Desc {
+                parameter_count: 0,
+                parameters: std::ptr::null(),
+                sampler_count: 0,
+                samplers: std::ptr::null(),
+                flags: 0x0080_0001,
+            },
+        };
+        let mut blob = std::ptr::null_mut();
+        let mut error = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            serialize_versioned(&desc, &mut blob, &mut error),
+            E_INVALIDARG
+        );
+        assert!(blob.is_null());
+        assert!(!error.is_null());
+        let error = error.cast_const().cast::<Object>();
+        let data = slot::<extern "system" fn(This) -> *const u8>(error, 0x18)(error);
+        let size = slot::<extern "system" fn(This) -> usize>(error, 0x20)(error);
+        // SAFETY: the host's blob, `size` bytes.
+        let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, size) });
+        assert!(
+            text.contains("Unsupported bit-flag set (root signature flags 800001)"),
+            "{text}"
+        );
+        slot::<extern "system" fn(This) -> u32>(error, 0x10)(error);
+    }
+
     /// Version 1.0 through the versioned entry point, with a console flag.
     #[cfg(windows)]
     #[test]
@@ -578,5 +681,23 @@ mod tests {
         );
         assert!(out.is_null());
         slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
+    }
+
+    /// The pipeline catalog names a root signature by its blob, and takes
+    /// nothing else for one.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_signature_is_named_by_its_blob() {
+        let blob = [1u8, 2, 3, 4];
+        let mut root = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, blob.as_ptr(), blob.len(), &ROOT_SIGNATURE_IIDS[0], &mut root), S_OK);
+        let hash = u64::from_le_bytes(blake3::hash(&blob).as_bytes()[..8].try_into().unwrap());
+        assert_eq!(digest(root), Some((hash, 4)));
+        assert_eq!(digest(std::ptr::null()), None);
+        let other = [0usize; 4];
+        assert_eq!(digest(other.as_ptr().cast()), None);
+        // Nothing mapped there: no fault.
+        assert_eq!(digest(0x10 as This), None);
+        slot::<extern "system" fn(This) -> u32>(root, 0x10)(root);
     }
 }

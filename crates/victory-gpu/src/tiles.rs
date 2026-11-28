@@ -279,6 +279,7 @@ impl Tiled {
     /// say, or cuts it in a way this does not handle; the caller then makes
     /// the texture the old way.
     pub(crate) fn make(device: &ID3D12Device, texture: &ID3D12Resource, levels: u32) -> Option<Tiled> {
+        let _create = crate::insight::lists::step(crate::insight::lists::Step::Create);
         if levels == 0 || levels > 16 {
             return None;
         }
@@ -647,13 +648,15 @@ impl Drop for Tiled {
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
 /// before `first` of a texture of `levels` levels: it starts at `first` if
-/// it started before it, shows as many levels fewer (clamped to the
-/// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
-/// the effective minimum LOD stays at the same resource level.
+/// it started before it and shows as many levels fewer (clamped to the
+/// remaining levels). Its `ResourceMinLODClamp` is counted from the
+/// resource's level 0, not the view's first, so it stays as it was
+/// ([`min_lod_kept`]).
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
     if first >= levels {
         return;
     }
+    let kept = min_lod_kept();
     let clamp = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
         if first <= *most {
             return;
@@ -663,7 +666,7 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
         if *mips != u32::MAX {
             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
         }
-        if *min_lod > 0.0 {
+        if !kept && *min_lod > 0.0 {
             *min_lod = (*min_lod - fewer as f32).max(0.0);
         }
     };
@@ -680,6 +683,18 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
         }
         _ => {}
     }
+}
+
+/// Whether [`show_from`] leaves a view's `ResourceMinLODClamp` as it is
+/// (`VICTORY_TILES_MIN_LOD`, on unless `0`: lowered by the levels the view
+/// starts later, as before). The clamp is counted from the resource's level
+/// 0, whatever level the view starts at (the GPU test
+/// `levels_on_demand_on_the_card` samples both views with a clamp of 3 and
+/// finds level 3 through each): lowered, a view moved past levels without
+/// tiles let samples reach levels more detailed than the title allowed.
+/// Found and fixed in VIctory-NVIDIA (trustno1-coder) too.
+fn min_lod_kept() -> bool {
+    crate::toggled!("VICTORY_TILES_MIN_LOD")
 }
 
 /// For the log, with the texture queue's line: what this saves, and what
@@ -1267,7 +1282,10 @@ void look() {
     /// (v) A view made by [`show_from`] of a texture whose level 0 has no
     /// tiles returns level 1's colour for a sample at level 0; the view as
     /// the title asked returns zero.
-    fn the_view_starts_at_the_first_level_with_tiles(rig: &mut Rig) -> Option<()> {
+    /// Samples at level 0 through a view made by [`show_from`] of a texture
+    /// whose level 0 has no tiles (the first word) and through the view as
+    /// the title asked (the second), both with `min_lod` as their clamp.
+    fn the_view_starts_at_the_first_level_with_tiles(rig: &mut Rig, min_lod: f32) -> Option<[u32; 2]> {
         rig.step = "step 5, the view from the first level with tiles";
         let cs = compile(LOOK, s!("look"), s!("cs_5_1")).ok()?;
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1313,7 +1331,7 @@ void look() {
                         MostDetailedMip: 0,
                         MipLevels: u32::MAX,
                         PlaneSlice: 0,
-                        ResourceMinLODClamp: 0.0,
+                        ResourceMinLODClamp: min_lod,
                     },
                 },
             };
@@ -1359,10 +1377,11 @@ void look() {
             back.Unmap(0, None);
             read
         };
-        eprintln!("a sample at level 0: {} through the view from level 1, {} through the view as asked", read[0], read[1]);
-        assert_eq!(read[0], 32, "the view from the first level with tiles reads level 1");
-        assert_eq!(read[1], 0, "the view from level 0 reads a level without tiles");
-        Some(())
+        eprintln!(
+            "a sample at level 0, clamp {min_lod}: {} through the view from level 1, {} through the view as asked",
+            read[0], read[1]
+        );
+        Some([read[0], read[1]])
     }
 
     fn a_full_card_keeps_new_levels_waiting(rig: &mut Rig) {
@@ -1451,8 +1470,15 @@ void look() {
         a_level_on_several_ranges(&mut rig);
         a_full_card_keeps_new_levels_waiting(&mut rig);
         a_claim_given_up_is_made_again(&mut rig);
-        if the_view_starts_at_the_first_level_with_tiles(&mut rig).is_none() {
-            eprintln!("the view test's shader or objects could not be made; that part was skipped");
+        // Without a clamp: the view from level 1 reads level 1, the one as
+        // asked a level without tiles. With a clamp of 3 both read level 3:
+        // the clamp counts from the resource's level 0 (`min_lod_kept`).
+        for (min_lod, expected) in [(0.0, [32, 0]), (3.0, [64, 64])] {
+            let Some(read) = the_view_starts_at_the_first_level_with_tiles(&mut rig, min_lod) else {
+                eprintln!("the view test's shader or objects could not be made; that part was skipped");
+                break;
+            };
+            assert_eq!(read, expected, "a clamp of {min_lod}");
         }
         rig.step = "the end";
         rig.check("every step done");
@@ -1481,7 +1507,7 @@ void look() {
     }
 
     #[test]
-    fn show_from_clamps_2d_and_2d_array_and_adjusts_min_lod() {
+    fn show_from_clamps_2d_and_2d_array_and_keeps_min_lod() {
         let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -1501,7 +1527,7 @@ void look() {
         assert_eq!(v2d.MostDetailedMip, 3);
         // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
         assert_eq!(v2d.MipLevels, 8);
-        assert_eq!(v2d.ResourceMinLODClamp, 0.5);
+        assert_eq!(v2d.ResourceMinLODClamp, 3.5, "counted from the resource's level 0");
 
         let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1523,7 +1549,7 @@ void look() {
         let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
         assert_eq!(varr.MostDetailedMip, 2);
         assert_eq!(varr.MipLevels, 4);
-        assert_eq!(varr.ResourceMinLODClamp, 0.0);
+        assert_eq!(varr.ResourceMinLODClamp, 1.5);
     }
 
     #[test]

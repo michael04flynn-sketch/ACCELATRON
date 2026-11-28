@@ -155,6 +155,96 @@ fn the_size_of_a_heap_texture_nothing_reads() {
     }
 }
 
+/// A view picked from the heap by index past the null slot of picked views
+/// (`set_view_pick_limit`) reads that slot, as the null slot below the
+/// host's dynamic slots; the table's view at a slot past it (the host's
+/// dynamic slots) does not, and without that slot the pick reads its own.
+#[test]
+fn a_view_picked_past_the_pick_limit_reads_that_slot_and_tables_do_not() {
+    // As `FROM_HEAP`, entry 3 (s12 = 96).
+    let from_heap = [
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8C_03FF, // s_mov_b32 s12, 96
+        0x0000_0060,
+        0xF40C_0203, // s_load_dwordx8 s[8:15], s[6:7], s12
+        0x1800_0000,
+    ];
+    let words = [TABLE, &from_heap, SIZES, STORE].concat();
+    let translated = |limit| {
+        super::shader::TEST_VIEW_PICK_LIMIT.set(limit);
+        let shader = build(&words, (8, 0));
+        super::shader::TEST_VIEW_PICK_LIMIT.set(None);
+        shader.expect("translates")
+    };
+    let (one, five, seven) = ([[0.0; 4]; 1], [[0.0; 4]; 15], [[0.0; 4]; 14]);
+    // The table's raw UAV at slot 2, past the limit of 1.
+    let views = [
+        View::Texture(1, 1, &one),
+        View::Texture(5, 3, &five),
+        View::RawUav(2),
+        View::Texture(7, 2, &seven),
+    ];
+    for (label, got) in run(&translated(None), &views) {
+        assert_eq!(got[..2], [7, 2], "{label}");
+    }
+    for (label, got) in run(&translated(Some(1)), &views) {
+        assert_eq!(got[..2], [5, 3], "{label}");
+    }
+}
+
+/// With the view map (`set_view_map`) a view picked from the heap by index is
+/// read at the host slot the map gives its page, `map[slot >> 10] + (slot &
+/// 1023)`, through the strides' buffer; the table's views stay where the
+/// table's offset says. Without the map the translation is the one of
+/// before, and reads the title's slot itself.
+#[test]
+fn a_view_picked_by_index_is_read_where_the_view_map_puts_its_page() {
+    use super::shader::{SLOT_STRIDES, SLOT_TABLE_STRIDES, VIEW_MAP, VIEW_MAP_BYTES};
+    // As `FROM_HEAP`, entry 3 (s12 = 96).
+    let from_heap = [
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8C_03FF, // s_mov_b32 s12, 96
+        0x0000_0060,
+        0xF40C_0203, // s_load_dwordx8 s[8:15], s[6:7], s12
+        0x1800_0000,
+    ];
+    let words = [TABLE, &from_heap, SIZES, STORE].concat();
+    let translated = |map| {
+        super::shader::TEST_VIEW_MAP.set(map);
+        let shader = build(&words, (8, 0));
+        super::shader::TEST_VIEW_MAP.set(None);
+        shader.expect("translates")
+    };
+    let (plain, off, on) = (translated(None), translated(Some(false)), translated(Some(true)));
+    assert_eq!(plain.dxil, off.dxil, "the switch off translates as before");
+    assert!(!off.root_srvs.contains(&SLOT_TABLE_STRIDES));
+    assert!(on.root_srvs.contains(&SLOT_TABLE_STRIDES) && !on.root_srvs.contains(&SLOT_STRIDES), "{:?}", on.root_srvs);
+    let (one, five, seven, nine, eleven) = ([[0.0; 4]; 1], [[0.0; 4]; 15], [[0.0; 4]; 14], [[0.0; 4]; 36], [[0.0; 4]; 66]);
+    // The table's raw UAV at slot 2.
+    let views = [
+        View::Texture(1, 1, &one),
+        View::Texture(5, 3, &five),
+        View::RawUav(2),
+        View::Texture(7, 2, &seven),
+        View::Texture(9, 4, &nine),
+        View::Texture(11, 6, &eleven),
+    ];
+    for (label, got) in run(&off, &views) {
+        assert_eq!(got[..2], [7, 2], "{label}: the title's slot 3");
+    }
+    // The strides' buffer, its map after them: page 0 of the title's slots
+    // at host slot 2, then in place.
+    let mut buffer = vec![0u32; ((VIEW_MAP + VIEW_MAP_BYTES) / 4) as usize];
+    for (base, want) in [(2, [11, 6]), (0, [7, 2]), (1, [9, 4])] {
+        buffer[VIEW_MAP as usize / 4] = base;
+        for (label, got) in super::waterfall_tests::run_with(&on, &views, &[(true, &buffer)]) {
+            assert_eq!(got[..2], want, "{label}: title slot 3 at host slot {}", base + 3);
+        }
+    }
+}
+
 /// Without the height nothing tells a 2D texture from the others: taken for
 /// one, as most are. A volume's depth or an array's layers are no 2D
 /// texture's.

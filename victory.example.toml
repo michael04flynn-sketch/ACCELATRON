@@ -1,7 +1,8 @@
 # Copy to `victory.toml` (git-ignored) and point it at YOUR files.
 # Every path must be OUTSIDE the repository; the tools refuse otherwise.
 # Environment variables (shown below) take precedence over this file.
-# VICTORY_CONFIG selects a different config file.
+# VICTORY_CONFIG selects a different config file; without it, `victory.toml`
+# in the current folder is read, else the one beside victory.exe.
 
 [paths]
 # Your own dump of the title.     env: VICTORY_GAME_DIR
@@ -22,3 +23,13 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+# VICTORY_* switches, as a starter script would set them. A variable the
+# environment has already keeps its value. `%NAME%` is replaced by that
+# variable; true and false are 1 and 0. A run's log file lists the switches
+# in effect and where each came from, and warns of names that are no switch
+# and of numbers it cannot read (0,75 for 0.75).
+[settings]
+# VICTORY_THIN = 1
+# VICTORY_RENDER_SCALE = 0.75
+# VICTORY_FRAMES_CSV = '%USERPROFILE%\Desktop\victory-frames.csv'

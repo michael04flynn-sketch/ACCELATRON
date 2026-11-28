@@ -1204,6 +1204,8 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    #[cfg(windows)]
+    let began = std::time::Instant::now();
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
@@ -1245,6 +1247,18 @@ extern "system" fn copy_page_mappings(
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+    }
+    #[cfg(windows)]
+    if crate::frames::on() {
+        let pages: u64 = batches
+            .into_iter()
+            .flatten()
+            .filter(|b| !b.ranges.is_null())
+            // SAFETY: as above.
+            .map(|b| unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) }.iter().map(|r| u64::from(r.count)).sum::<u64>())
+            .sum();
+        crate::frames::add(crate::frames::PAGE_MAP_US, began.elapsed().as_micros() as u64);
+        crate::frames::add(crate::frames::PAGE_MAP_PAGES, pages);
     }
     S_OK
 }

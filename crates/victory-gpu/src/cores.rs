@@ -318,6 +318,63 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// Whether the threads the submitting thread waits for run at its priority
+/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
+/// the title runs): above normal, ahead of the title's threads and of the
+/// threads that translate lists (those stay as they are; the pipeline
+/// workers below normal). They are the threads that spread its work
+/// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
+/// records and the one that passes over the heap's views beside the lists.
+///
+/// Measured in VIctory-NVIDIA (i5-12400F, six cores, twelve threads): the
+/// title's threads and eight translating lists kept every core busy, and the
+/// submitting thread (above normal since `queue::behind`) stood waiting for
+/// helpers at normal priority that were not running; a frame's timeline had
+/// them woken and not running for 4-11 ms of its chain. With `VICTORY_AB` in
+/// one run (run10, Series S at 540p, medians of 5-second windows, off / on):
+/// 8.6 / 9.6 fps, refreshes 23.1 / 17.6 ms a frame, waiting for the heaps'
+/// records 6.2 / 2.5 ms, the card idle behind the submitting thread 24.7 /
+/// 13.2 ms. Our tester's Ryzen 5 3600 (six cores, card busy ~30 %) is in the
+/// same place.
+fn helpers_raised() -> bool {
+    crate::toggled!("VICTORY_HELPER_PRIORITY")
+}
+
+/// The priority a helper ([`helpers_raised`]) is to run at.
+fn helper_level(raised: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    if raised { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }
+}
+
+/// A helper thread's priority ([`helpers_raised`]), made where the thread
+/// starts; [`Self::keep`] is called before each piece of work and asks the
+/// system only when the switch has changed.
+pub(crate) struct Priority {
+    applied: Option<bool>,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: None };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        let on = helpers_raised();
+        if self.applied == Some(on) {
+            return;
+        }
+        // SAFETY: our own thread.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), helper_level(on)) } != 0;
+        if self.applied.is_none() {
+            tracing::debug!(raised = on, set, "a helper thread's priority (VICTORY_HELPER_PRIORITY)");
+        }
+        self.applied = Some(on);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +420,30 @@ mod tests {
         // A larger cache of under eight sets: nothing.
         let few: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB })).collect();
         assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    /// A helper runs at the submitting thread's priority (above normal)
+    /// unless `VICTORY_HELPER_PRIORITY=0`, and a thread's own priority is
+    /// what `keep` leaves.
+    #[test]
+    fn a_helper_runs_at_the_priority_the_switch_says() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(helper_level(true), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(helper_level(false), THREAD_PRIORITY_NORMAL);
+        let (level, kept) = std::thread::spawn(|| {
+            let mut priority = Priority::new();
+            // SAFETY: our own thread.
+            let level = unsafe { GetThreadPriority(GetCurrentThread()) };
+            priority.keep();
+            // SAFETY: as above.
+            (level, unsafe { GetThreadPriority(GetCurrentThread()) })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(level, helper_level(helpers_raised()));
+        assert_eq!(kept, level);
     }
 
     #[test]

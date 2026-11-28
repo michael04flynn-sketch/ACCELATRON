@@ -237,6 +237,7 @@ pub(super) fn load(dir: &Path) -> Result<Host, String> {
         dispatch,
         device,
         provider_id: ID,
+        provider_name: NAME.to_string_lossy().into_owned(),
     })
 }
 

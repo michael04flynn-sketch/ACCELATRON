@@ -274,9 +274,18 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        // (For the frames' rows: what it stood for, lists
+                        // still being translated or a wait.)
+                        let stood = Instant::now();
+                        let what = if state.items.iter().any(|e| e.what.folded()) {
+                            crate::frames::SUBMIT_FOR_LISTS_US
+                        } else {
+                            crate::frames::SUBMIT_FOR_WAITS_US
+                        };
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        crate::frames::add(what, stood.elapsed().as_micros() as u64);
                         if out.timed_out() {
                             break;
                         }
@@ -612,6 +621,7 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let _busy = crate::frames::stretch(crate::frames::SUBMIT_BUSY_US);
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -819,6 +829,7 @@ pub(super) fn drain() {
     LANE.drain();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
+    crate::frames::add(crate::frames::DRAIN_WAIT_US, began.elapsed().as_micros() as u64);
 }
 
 /// A submission of `lists` to queue `this`.
@@ -853,6 +864,7 @@ fn room(queued: u64) {
         let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        crate::frames::add(crate::frames::ROOM_WAIT_US, began.elapsed().as_micros() as u64);
     }
 }
 
@@ -921,8 +933,11 @@ pub(super) fn present(
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
+    // (The frames' rows: the frame that ends meanwhile takes its part.)
+    let at_present = crate::frames::stretch(crate::frames::PRESENT_WAIT_US);
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    drop(at_present);
 }
 
 /// For the frame-rate line.

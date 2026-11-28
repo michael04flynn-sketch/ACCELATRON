@@ -36,6 +36,15 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    /// `VICTORY_*` switches; `settings` puts them into the environment.
+    #[serde(default)]
+    settings: toml::Table,
+}
+
+/// The `[settings]` table of a config file's text.
+pub(crate) fn file_settings(text: &str) -> Result<toml::Table> {
+    let parsed: FileConfig = toml::from_str(text)?;
+    Ok(parsed.settings)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -53,21 +62,13 @@ struct FilePaths {
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        let explicit = explicit_config_path(|k| std::env::var_os(k));
-        let path = explicit
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("victory.toml"));
-        let file = if path.is_file() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            Some((path, text))
-        } else if let Some(p) = explicit {
-            anyhow::bail!(
-                "VICTORY_CONFIG points at {}, which does not exist",
-                p.display()
-            );
-        } else {
-            None
+        let file = match config_file()? {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                Some((path, text))
+            }
+            None => None,
         };
         let (source, parsed) = match file {
             Some((path, text)) => {
@@ -99,8 +100,9 @@ impl Config {
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config {
-            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            // (`game_dir = ''`, as a file handed out has it, is not set.)
+            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir.filter(|p| !p.as_os_str().is_empty())),
             xess_dir: env_path("VICTORY_XESS_DIR").or(file.xess_dir),
             cache_dir,
             data_dir,
@@ -111,10 +113,16 @@ impl Config {
 
     /// The game directory, or a helpful error if it is not configured.
     pub fn require_game_dir(&self) -> Result<&Path> {
-        self.game_dir.as_deref().context(
-            "no game directory configured: set VICTORY_GAME_DIR or [paths].game_dir in \
-             victory.toml (see victory.example.toml)",
-        )
+        let file = match &self.source {
+            Some(path) => path.display().to_string(),
+            None => beside_exe().map_or_else(|| "victory.toml".to_owned(), |p| p.display().to_string()),
+        };
+        self.game_dir.as_deref().with_context(|| {
+            format!(
+                "no game directory configured: write the folder of your own dump of the title as \
+                 game_dir under [paths] in {file}, or set VICTORY_GAME_DIR (see victory.example.toml)"
+            )
+        })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
@@ -126,6 +134,34 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+/// The config file: the one `VICTORY_CONFIG` names, else `victory.toml` in
+/// the current folder, else the one beside the executable (a starter
+/// double-clicked runs in its own folder, a shortcut may not); `None` if
+/// there is none. An error if `VICTORY_CONFIG` names a file that does not
+/// exist.
+pub fn config_file() -> Result<Option<PathBuf>> {
+    if let Some(path) = explicit_config_path(|k| std::env::var_os(k)) {
+        anyhow::ensure!(
+            path.is_file(),
+            "VICTORY_CONFIG points at {}, which does not exist",
+            path.display()
+        );
+        return Ok(Some(path));
+    }
+    let here = PathBuf::from("victory.toml");
+    if here.is_file() {
+        // Absolute, for the messages that name it.
+        return Ok(Some(std::path::absolute(&here).unwrap_or(here)));
+    }
+    Ok(beside_exe().filter(|p| p.is_file()))
+}
+
+/// `victory.toml` beside the running executable.
+fn beside_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("victory.toml"))
 }
 
 /// The config file explicitly named by the environment, if any. An empty

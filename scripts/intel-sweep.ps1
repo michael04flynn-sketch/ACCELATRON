@@ -136,6 +136,24 @@ $experiments = [ordered]@{
     'xess-maprun-skiprt'         = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1'; VICTORY_SKIP_PIPELINES = '3592426e3e9142d8,f22a76fcb967ee59,b58eb3ca6ee46427,6d7fe7745ab9c6d8,f607780aa8e502d0,36f04a4ed0ad1d9b' } }
     # the same with the stand-in for the indirect light (`VICTORY_AMBIENT=1`, ambient.rs)
     'xess-maprun-skiprt-ambient' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1'; VICTORY_AMBIENT = '1'; VICTORY_SKIP_PIPELINES = '3592426e3e9142d8,f22a76fcb967ee59,b58eb3ca6ee46427,6d7fe7745ab9c6d8,f607780aa8e502d0,36f04a4ed0ad1d9b' } }
+    # the merge with VIctory-NV (2026-11-28): every switch of NV's that is on by default, off (tables and textures, threads and translator, measuring and sound)
+    'merge-off-all' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_ALIAS_HOST_WRITTEN = '0'; VICTORY_LIST_VIEWS_HELD = '0'; VICTORY_LIST_HOLDS = '0'; VICTORY_TABLE_REACH = '0'; VICTORY_QUICK_LOOKUPS = '0'; VICTORY_COPY_APART = '0'; VICTORY_STALE_APART = '0'; VICTORY_FLIP_REQUEUE = '0'; VICTORY_VIEW_PICK_NULL = '0'; VICTORY_READY_AFTER_STAGING = '0'; VICTORY_DYNAMIC_STRIDES = '0'; VICTORY_QUEUE_MARKS = '0'; VICTORY_HELPER_PRIORITY = '0'; VICTORY_WIDE_WAKE_FEW = '0'; VICTORY_THREAD_TICKET = '0'; VICTORY_TRACE_GUARDS = '0'; VICTORY_RESTORED_LANES = '0'; VICTORY_BAKE_MORE_SHADERS = '0'; VICTORY_BAKE_GEOMETRY = '0'; VICTORY_TABLE_VIEW_KINDS = '0'; VICTORY_INSIGHT = '0'; VICTORY_SUBMIT_SPLIT = '0'; VICTORY_DSP_CONVOLVE = '0' } }
+    # the merge: only NV's tables, lists and textures group off
+    'merge-off-a' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_ALIAS_HOST_WRITTEN = '0'; VICTORY_LIST_VIEWS_HELD = '0'; VICTORY_LIST_HOLDS = '0'; VICTORY_TABLE_REACH = '0'; VICTORY_QUICK_LOOKUPS = '0'; VICTORY_COPY_APART = '0'; VICTORY_STALE_APART = '0'; VICTORY_FLIP_REQUEUE = '0'; VICTORY_VIEW_PICK_NULL = '0'; VICTORY_READY_AFTER_STAGING = '0'; VICTORY_DYNAMIC_STRIDES = '0'; VICTORY_QUEUE_MARKS = '0' } }
+    # the merge: only NV's threads and translator group off
+    'merge-off-b' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_HELPER_PRIORITY = '0'; VICTORY_WIDE_WAKE_FEW = '0'; VICTORY_THREAD_TICKET = '0'; VICTORY_TRACE_GUARDS = '0'; VICTORY_RESTORED_LANES = '0'; VICTORY_BAKE_MORE_SHADERS = '0'; VICTORY_BAKE_GEOMETRY = '0'; VICTORY_TABLE_VIEW_KINDS = '0' } }
+    # the merge: only NV's measuring and sound group off
+    'merge-off-c' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_INSIGHT = '0'; VICTORY_SUBMIT_SPLIT = '0'; VICTORY_DSP_CONVOLVE = '0' } }
+    # the merge: NV's lookups, copies, stale and flip switches off (host textures piled up to 34,000 with them on, 11,000 off)
+    'merge-off-a1' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_QUICK_LOOKUPS = '0'; VICTORY_COPY_APART = '0'; VICTORY_STALE_APART = '0'; VICTORY_FLIP_REQUEUE = '0'; VICTORY_READY_AFTER_STAGING = '0' } }
+    # the merge: NV's alias, list views and holds, table reach, view pick, strides and marks off
+    'merge-off-a2' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_ALIAS_HOST_WRITTEN = '0'; VICTORY_LIST_VIEWS_HELD = '0'; VICTORY_LIST_HOLDS = '0'; VICTORY_TABLE_REACH = '0'; VICTORY_VIEW_PICK_NULL = '0'; VICTORY_DYNAMIC_STRIDES = '0'; VICTORY_QUEUE_MARKS = '0' } }
+    # the merge: NV's flip requeue and stale-apart switches off (the leak of host textures was in a1, not a2)
+    'merge-off-x' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_FLIP_REQUEUE = '0'; VICTORY_STALE_APART = '0' } }
+    # the merge: NV's quick lookups, copy-apart and ready-after-staging off
+    'merge-off-y' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info'; VICTORY_QUICK_LOOKUPS = '0'; VICTORY_COPY_APART = '0'; VICTORY_READY_AFTER_STAGING = '0' } }
+    # the merged build as it is, with the log file on (VICTORY_LOG=info)
+    'merge-on' = @{ MeshTest = ''; More = @{ VICTORY_LOG = 'info' } }
     # the launcher's mapping settings since 2026-11-28 are one thread and runs of pages (play-intel-lowmem.ps1); this is the
     # way before it, eight threads and a view a page, for comparisons with the runs of that morning
     'xess-map8'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '8'; VICTORY_MAP_RUNS = '0' } }

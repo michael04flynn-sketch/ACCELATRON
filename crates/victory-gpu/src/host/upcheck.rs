@@ -512,7 +512,9 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
 /// The words that differ.
 fn look(host: &Host) -> Option<u64> {
     let pass = pass(host)?;
-    let copies = crate::shadow::carded_copies();
+    // What shaders wrote into copies `VICTORY_WC_NO_BACK` leaves on the card
+    // is not their CPU side's, by design: not looked at.
+    let copies: Vec<_> = crate::shadow::carded_copies().into_iter().filter(|s| !s.leaves_writes_on_card()).collect();
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
     for shadow in &copies {

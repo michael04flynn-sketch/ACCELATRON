@@ -92,9 +92,14 @@ impl Placed {
         if !free {
             return None;
         }
-        copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        let whole = copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
-        // Title memory that is not all there was left alone.
+        if whole {
+            return Some(bytes);
+        }
+        // Title memory that is not all there was left alone, or written piece
+        // by piece: what it holds now is read back. (Only then: the read and
+        // compare of up to 8 MiB was done after every such copy.)
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
@@ -292,6 +297,19 @@ impl HostList {
             (None, None) => return false,
         }
         unsafe { wait_for_all(host, &self.list) };
+        // A copy in the card's memory came out of the common state into
+        // `COPY_DEST` with this copy, and stays there for the rest of the
+        // list: a later draw or dispatch of the list that reads it as a root
+        // view reads a buffer in a copy's state. The debug layer said so
+        // 10,000 times in a few minutes on an RTX 5060 once small buffers
+        // were on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`); the global
+        // barrier above orders the work but leaves the state as it was.
+        if to.carded() {
+            // SAFETY: an open list; the copy just put the buffer in `COPY_DEST`.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);

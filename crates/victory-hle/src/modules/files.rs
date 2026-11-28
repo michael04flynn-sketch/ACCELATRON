@@ -562,6 +562,25 @@ pub extern "system" fn ReadFile(
     done
 }
 
+// Kernel reads of title memory: the title's file writes. The kernel reads
+// the buffer itself, and a page with no access (the memory census's probe,
+// `VICTORY_MEMORY_CENSUS=1`) fails the call instead of faulting into the
+// probe's handler: such pages in it are opened first, and never probed again.
+// With the census off a load and a branch.
+
+pub extern "system" fn WriteFile(
+    file: *mut c_void,
+    buffer: *const u8,
+    len: u32,
+    written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    victory_gpu::kernel_reading(buffer as usize, len as usize);
+    host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, written, overlapped,
+    )
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -722,6 +741,7 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
+            hle_export!(WriteFile),
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),

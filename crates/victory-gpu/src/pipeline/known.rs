@@ -35,6 +35,8 @@ mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+/// Compiler crashes and hangs recorded by `victory warm` and the runtime guard.
+pub const WARM_BAD_FILE: &str = "warm-bad.txt";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -247,7 +249,8 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the order the static
+/// samplers are made in.
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
@@ -257,7 +260,70 @@ pub fn fingerprint() -> String {
     // (After the host: whether mesh programs run as twins depends on the adapter.) The twins and
     // their drawing pipelines are made with the others, so a change in it makes the old ones stale.
     h.update(&[u8::from(crate::twin::on())]);
+    // Pipelines made with the static samplers in another order are not the
+    // driver's to find again (`super::samplers`).
+    h.update(&super::samplers::scheme());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Whether `warm-bad.txt` is ignored (`VICTORY_WARM_BAD=0`).
+pub fn bad_list_disabled() -> bool {
+    std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0")
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Formats a `warm-bad.txt` entry with the pipeline key in column one (so
+/// older binaries still quarantine the key) and a tagged fingerprint so
+/// driver or translator updates retry it automatically.
+pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        format!("{key} fp={fingerprint}")
+    } else {
+        format!("{key} fp={fingerprint} {reason}")
+    }
+}
+
+/// Pipeline keys from `warm-bad.txt` that apply to `fingerprint`.
+///
+/// Blank lines and `#` comments are ignored. Entries tagged with a
+/// fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
+/// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their
+/// fingerprint matches `fingerprint`, so a driver or translator update
+/// automatically retries them. Legacy or manually added bare-key lines
+/// (`<key> ...`) continue to apply regardless of fingerprint.
+pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if let Some(second) = parts.next() {
+            if let Some(fp) = second.strip_prefix("fp=")
+                && is_hex(fp, 16)
+            {
+                if fp == fingerprint {
+                    keys.insert(first.to_owned());
+                }
+                continue;
+            }
+            if is_hex(first, 16) && is_hex(second, 32) {
+                if first == fingerprint {
+                    keys.insert(second.to_owned());
+                }
+                continue;
+            }
+        }
+        keys.insert(first.to_owned());
+    }
+    keys
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -305,6 +371,43 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// A pipeline known from earlier runs: its key, shaders and graphics state.
+pub(super) type Entry = (String, Vec<Arc<Shader>>, Option<Box<GraphicsState>>);
+
+/// The pipelines known in `dir` whose keys are among `keys`, with their
+/// shaders read from the book (for `super::preload`). Those whose shaders
+/// are not all there are left out.
+pub(super) fn entries(dir: &Path, keys: &HashSet<String>) -> Vec<Entry> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut wanted = Vec::new();
+    walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if keys.contains(&key) {
+            wanted.push((key, bytes.to_vec()));
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let mut seen = HashSet::new();
+    wanted
+        .into_iter()
+        .filter(|(key, _)| seen.insert(key.clone()))
+        .filter_map(|(key, entry)| {
+            let (shaders, g) = parse(&entry, &mut read)?;
+            Some((key, shaders, g))
+        })
+        .collect()
 }
 
 #[allow(clippy::type_complexity)]
@@ -558,6 +661,41 @@ mod tests {
     }
 
     #[test]
+    fn entries_are_read_back_by_key_with_their_shaders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let container = b"a container of the title".to_vec();
+        let hash = *blake3::hash(&container).as_bytes();
+        let mut shaders = vec![5u8];
+        shaders.extend(hash);
+        shaders.extend((container.len() as u32).to_le_bytes());
+        shaders.extend(&container);
+        std::fs::write(dir.join(SHADERS), &shaders).unwrap();
+        // Three compute pipelines: one wanted, one wanted whose shader is not
+        // in the book, one not wanted.
+        let mut pipelines = Vec::new();
+        for (key, shader) in [([1u8; 16], hash), ([2; 16], [7; 32]), ([3; 16], hash)] {
+            let mut entry = key.to_vec();
+            entry.push(1);
+            entry.push(5);
+            entry.extend(shader);
+            entry.push(0);
+            pipelines.extend((entry.len() as u32).to_le_bytes());
+            pipelines.extend(entry);
+        }
+        std::fs::write(dir.join(PIPELINES), &pipelines).unwrap();
+        let wanted: HashSet<String> = ["01".repeat(16), "02".repeat(16)].into_iter().collect();
+        let found = entries(dir, &wanted);
+        assert_eq!(found.len(), 1);
+        let (key, shaders, graphics) = &found[0];
+        assert_eq!(key, &"01".repeat(16));
+        assert_eq!(shaders.len(), 1);
+        assert_eq!(shaders[0].stage, "compute");
+        assert_eq!(shaders[0].container, container);
+        assert!(graphics.is_none());
+    }
+
+    #[test]
     fn a_torn_end_is_not_read() {
         let dir = std::env::temp_dir().join(format!("victory-known-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -581,5 +719,69 @@ mod tests {
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_keys_expire_with_fingerprint_and_skip_comments() {
+        let k_stale = "a".repeat(32);
+        let k_warm = "b".repeat(32);
+        let k_no_reason = "c".repeat(32);
+        let k_tab = "d".repeat(32);
+        let k_fp_first = "e".repeat(32);
+        let k_legacy = "f".repeat(32);
+        let k_bare = "1".repeat(32);
+        let k_bad_tag = "2".repeat(32);
+
+        let warm_line = format_bad_entry(&k_warm, "8899aabbccddeeff", "hung for 180 s");
+        assert_eq!(warm_line.split(' ').next(), Some(k_warm.as_str()));
+        let stale_line = format_bad_entry(&k_stale, "0011223344556677", "exit code: 0xc0000005");
+        let no_reason_line = format_bad_entry(&k_no_reason, "8899aabbccddeeff", "");
+        assert_eq!(no_reason_line, format!("{k_no_reason} fp=8899aabbccddeeff"));
+
+        let text = format!(
+            "\n   \n# comment\n   # indented comment\n\
+             {stale_line}\n\
+             {warm_line}\n\
+             {no_reason_line}\n\
+             \t{k_tab}\tfp=8899aabbccddeeff\tended the compiler\n\
+             8899aabbccddeeff {k_fp_first} legacy fp-first\n\
+             {k_legacy} legacy crash\n\
+             {k_bare}\n\
+             manual-skip-key reason\n\
+             {k_bad_tag} fp=nothex reason\n"
+        );
+
+        assert_eq!(
+            parse_bad_keys(&text, "8899aabbccddeeff"),
+            HashSet::from([
+                k_warm,
+                k_no_reason,
+                k_tab,
+                k_fp_first,
+                k_legacy.clone(),
+                k_bare.clone(),
+                "manual-skip-key".to_owned(),
+                k_bad_tag.clone(),
+            ])
+        );
+        assert_eq!(
+            parse_bad_keys(&text, "0011223344556677"),
+            HashSet::from([
+                k_stale,
+                k_legacy.clone(),
+                k_bare.clone(),
+                "manual-skip-key".to_owned(),
+                k_bad_tag.clone(),
+            ])
+        );
+        assert_eq!(
+            parse_bad_keys(&text, "ffffffffffffffff"),
+            HashSet::from([
+                k_legacy,
+                k_bare,
+                "manual-skip-key".to_owned(),
+                k_bad_tag,
+            ])
+        );
     }
 }

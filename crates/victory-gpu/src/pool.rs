@@ -402,6 +402,13 @@ unsafe impl Send for Upload {}
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).counted(&TEXTURE_COUNTS));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT).counted(&STAGING_COUNTS));
 
+/// [`TEXTURES`], its waits counted by the insight (`Lock::PoolTextures`): a
+/// block is made under it (`CreateHeap`, made resident, waited for until
+/// mapped).
+fn textures() -> std::sync::MutexGuard<'static, Pool<ID3D12Heap>> {
+    crate::insight::lists::held(&TEXTURES, crate::insight::lists::Lock::PoolTextures)
+}
+
 /// Bytes of the blocks made and let go since the start, as
 /// `[textures made, textures let go, staging made, staging let go]`: atomics
 /// only, for the card line (`copystat`).
@@ -425,12 +432,12 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * block_bytes()).saturating_sub(HELD.load(Ordering::Relaxed))
+    (textures().blocks() as u64 * block_bytes()).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (block_bytes() >> 20), lock(&STAGING).blocks() as u64 * (block_bytes() >> 20)]
+    [textures().blocks() as u64 * (block_bytes() >> 20), lock(&STAGING).blocks() as u64 * (block_bytes() >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -517,7 +524,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            textures().give(gone.piece, now());
         }
         left
     }
@@ -708,6 +715,7 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
+    let _create = crate::insight::lists::step(crate::insight::lists::Step::Create);
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
     // each otherwise.
@@ -723,8 +731,7 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = textures().take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: block_bytes(),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -754,13 +761,18 @@ pub(crate) unsafe fn texture(
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
+            // What another texture left in the piece is made zero before any
+            // list reads it ([`to_clear`]).
+            if again && clear_on() {
+                to_clear(&made, state);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
                 crate::book::block(&heap, &made, piece.start, block_bytes());
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = textures().blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -776,7 +788,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            textures().give(piece, now());
             None
         }
     }
@@ -972,7 +984,7 @@ mod tests {
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
-        let resting = || lock(&TEXTURES).resting.len();
+        let resting = || textures().resting.len();
         let before = resting();
         let other = t.clone();
         drop(t);
@@ -992,4 +1004,501 @@ mod tests {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
+}
+
+/// Textures cut from a piece that held another texture before (memory below
+/// its block's high-water mark), with the state each was made in: what the
+/// piece holds is that texture's texels, which a slot or a table showed
+/// where no upload of the new one reached (levels not uploaded yet, an
+/// upload left out, a texture whose memory the host wrote and that is not
+/// uploaded for it: colourful noise, a normal map's purple on skin in the
+/// user's runs of 2026-11-28). Each is made zero before any list reads it:
+/// [`clear_ahead`], ahead of every submission, on the queue the lists run
+/// on. A new piece of a new block is zero already (the system clears a heap
+/// it makes).
+static TO_CLEAR: Mutex<Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>> = Mutex::new(Vec::new());
+
+/// Since the start: textures cleared, their bytes; first uploads recorded
+/// into textures cut from blocks; first uploads turned away from the copy
+/// queue for a texture not cleared yet (`crate::texture::ahead`).
+pub(crate) static CLEARS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether textures cut from a piece another texture used are made zero
+/// before any list reads them (`VICTORY_POOL_CLEAR`, on; 0: they hold what
+/// the piece held until an upload reaches them, as before).
+pub(crate) fn clear_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_CLEAR").is_none_or(|v| v != "0"))
+}
+
+/// `texture`, made in `state` in a piece another texture used, is to be made
+/// zero ahead of the next submission ([`clear_ahead`]).
+pub(crate) fn to_clear(texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
+    lock(&TO_CLEAR).push((texture.clone(), state));
+}
+
+/// Whether `texture` waits to be made zero ([`to_clear`]): nothing may write
+/// it before (an upload would be cleared after it).
+pub(crate) fn clear_waits(texture: &ID3D12Resource) -> bool {
+    let raw = texture.as_raw();
+    lock(&TO_CLEAR).iter().any(|(t, _)| t.as_raw() == raw)
+}
+
+/// A buffer of zeros in the card's memory (a committed resource: the system
+/// clears it) of at least `bytes`, made larger when one is needed.
+fn zeros(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
+    static ZEROS: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
+    let mut zeros = lock(&ZEROS);
+    if let Some((buffer, size)) = zeros.as_ref()
+        && *size >= bytes
+    {
+        return Some(buffer.clone());
+    }
+    let size = bytes.next_power_of_two().max(16 << 20);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; a committed resource is zeroed by the system.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+        .inspect_err(|e| tracing::warn!(error = %e, size, "no buffer of zeros to clear textures from"))
+        .ok()?;
+    let made = made?;
+    crate::host::name(&made, || "zeros for textures cut from blocks".to_owned());
+    if let Some((old, _)) = zeros.replace((made.clone(), size)) {
+        crate::host::retire_resource(old);
+    }
+    Some(made)
+}
+
+/// Records into `list` the copies that make every subresource of `texture`
+/// (now in `state`, and left in it) zero: its bytes, and the buffer of zeros
+/// read, which the caller holds until the list has run.
+///
+/// # Safety
+/// `list` is open on a queue that runs before any list that reads `texture`.
+pub(crate) unsafe fn record_clear(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(u64, ID3D12Resource)> {
+    // SAFETY: plain queries on live objects.
+    let desc = unsafe { texture.GetDesc() };
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    let subresources = u32::from(desc.MipLevels.max(1)) * layers;
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources as usize];
+    let mut rows = vec![0u32; subresources as usize];
+    let mut row_bytes = vec![0u64; subresources as usize];
+    let mut total = 0u64;
+    // SAFETY: arrays of `subresources` entries.
+    unsafe {
+        device.GetCopyableFootprints(
+            &desc,
+            0,
+            subresources,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            Some(row_bytes.as_mut_ptr()),
+            Some(&mut total),
+        )
+    };
+    // The largest subresource, each read from the start of the zeros.
+    let most = footprints
+        .iter()
+        .zip(&rows)
+        .map(|(f, &rows)| u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth))
+        .max()?;
+    let zeros = zeros(device, most)?;
+    let barrier = |before, after| crate::host::transition(texture, before, after);
+    let moves = state != D3D12_RESOURCE_STATE_COPY_DEST;
+    // SAFETY: an open list; live resources the caller keeps until it has
+    // run; the footprints are the texture's, each within the zeros.
+    unsafe {
+        if moves {
+            list.ResourceBarrier(&[barrier(state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        for (i, footprint) in footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: std::mem::transmute_copy(&zeros),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint.Footprint },
+                },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        if moves {
+            list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, state)]);
+        }
+    }
+    Some((total, zeros))
+}
+
+/// Lists of ours that cleared textures, with what they hold and the value of
+/// [`CLEAR_FENCE`] after them: used again when that has passed.
+struct ClearList {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    held: Vec<ID3D12Resource>,
+    after: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; a list is used by one thread at a
+// time (the one that submits, under the lock below).
+unsafe impl Send for ClearList {}
+
+static CLEAR_LISTS: Mutex<(Vec<ClearList>, Option<(ID3D12Fence, u64)>)> = Mutex::new((Vec::new(), None));
+
+/// Makes every texture waiting to be made zero ([`to_clear`]) zero, by a list
+/// sent to `queue` now: called by the thread that submits, before it sends a
+/// submission's lists to that queue, so that it runs before them and before
+/// anything later. How many textures it cleared.
+pub(crate) fn clear_ahead(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> usize {
+    let waiting = std::mem::take(&mut *lock(&TO_CLEAR));
+    if waiting.is_empty() {
+        return 0;
+    }
+    let mut lists = lock(&CLEAR_LISTS);
+    let (ready, fence) = &mut *lists;
+    let made_fence = fence.get_or_insert_with(|| {
+        // SAFETY: plain creation.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        (fence, 0)
+    });
+    let (fence, value) = (made_fence.0.clone(), &mut made_fence.1);
+    // SAFETY: a live fence.
+    let done = unsafe { fence.GetCompletedValue() };
+    let at = ready.iter().position(|l| l.after <= done);
+    let mut cl = match at {
+        Some(at) => {
+            let mut cl = ready.swap_remove(at);
+            cl.held.clear();
+            // SAFETY: the list has run (its value passed).
+            if unsafe { cl.allocator.Reset().and_then(|()| cl.list.Reset(&cl.allocator, None)) }.is_err() {
+                return 0;
+            }
+            cl
+        }
+        None => {
+            // SAFETY: plain creation.
+            let made = unsafe {
+                device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).and_then(|allocator| {
+                    let list: ID3D12GraphicsCommandList =
+                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    Ok(ClearList { allocator, list, held: Vec::new(), after: 0 })
+                })
+            };
+            match made {
+                Ok(cl) => cl,
+                Err(e) => {
+                    tracing::warn!(error = %e, "no list to clear textures cut from blocks");
+                    return 0;
+                }
+            }
+        }
+    };
+    let mut cleared = 0;
+    for (texture, state) in waiting {
+        // SAFETY: an open list sent to `queue` before what reads them.
+        if let Some((bytes, zeros)) = unsafe { record_clear(device, &cl.list, &texture, state) } {
+            cleared += 1;
+            CLEARS[0].fetch_add(1, Ordering::Relaxed);
+            CLEARS[1].fetch_add(bytes, Ordering::Relaxed);
+            cl.held.push(zeros);
+        }
+        cl.held.push(texture);
+    }
+    *value += 1;
+    cl.after = *value;
+    // SAFETY: a closed list of ours and our fence.
+    unsafe {
+        if cl.list.Close().is_ok() {
+            queue.ExecuteCommandLists(&[Some(cl.list.cast().expect("a command list"))]);
+            let _ = queue.Signal(&fence, *value);
+        }
+    }
+    ready.push(cl);
+    cleared
+}
+
+/// With the frame line, a frame over `frames`: textures cut from a piece
+/// another used made zero and their megabytes, first uploads recorded into
+/// textures cut from blocks, first uploads kept from the copy queue for one
+/// not cleared yet; and, of slots, those shown later than at once for a
+/// texture new while older lists ran (`VICTORY_SHOW_NEW_LATER`) and those
+/// given the neutral texture meanwhile.
+pub(crate) fn clears_line(frames: f64) {
+    static LAST: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+    let now = [
+        CLEARS[0].load(Ordering::Relaxed),
+        CLEARS[1].load(Ordering::Relaxed),
+        CLEARS[2].load(Ordering::Relaxed),
+        CLEARS[3].load(Ordering::Relaxed),
+        crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed),
+        crate::descriptor::host::neutral_given(),
+    ];
+    let mut last = lock(&LAST);
+    let d: Vec<f64> = now.iter().zip(last.iter()).map(|(n, l)| n.saturating_sub(*l) as f64 / frames.max(1.0)).collect();
+    *last = now;
+    if d.iter().all(|&x| x == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "insight pool: cleared={:.1} cleared_mb={:.2} filled={:.1} ahead_kept={:.1} held_new={:.1} neutral={:.1} (VICTORY_POOL_CLEAR={})",
+        d[0],
+        d[1] / 1048576.0,
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        u8::from(clear_on())
+    );
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// A piece taken where another lay before is told so; one of new memory
+    /// is not.
+    #[test]
+    fn a_piece_another_used_is_told_apart() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let (first, _, again) = pool.take(BLOCK / 4, 4096, 0, || Some(1)).unwrap();
+        assert!(!again, "new memory");
+        let (_, _, again) = pool.take(BLOCK / 4, 4096, 0, || Some(1)).unwrap();
+        assert!(!again, "new memory past the first");
+        pool.give(first, 0);
+        let (_, _, again) = pool.take(BLOCK / 4, 4096, REST + 1, || Some(1)).unwrap();
+        assert!(again, "the first piece's memory, rested");
+    }
+
+    /// 64x64 RGBA8, one level.
+    fn desc(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    /// Runs `record` in a list of its own on `queue` and waits for it.
+    fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        // SAFETY: plain object creation; the list runs to its end before this
+        // returns, with everything it names alive.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            record(&list);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            wait(device, queue);
+        }
+    }
+
+    /// Waits for what `queue` was sent.
+    fn wait(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+        // SAFETY: plain object creation and a wait for our own fence.
+        unsafe {
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            windows::Win32::System::Threading::WaitForSingleObject(event, 10_000);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+    }
+
+    /// The texels of `texture` (64x64 RGBA8, in COPY_SOURCE after `before`)
+    /// as the card holds them.
+    fn texels(device: &ID3D12Device, queue: &ID3D12CommandQueue, texture: &ID3D12Resource, before: D3D12_RESOURCE_STATES) -> Vec<u32> {
+        let host = crate::host::host().unwrap();
+        let (readback, read) = host.shared_buffer(64 * 256).expect("a buffer to read back into");
+        run(device, queue, |list| {
+            // SAFETY: an open list; live resources; a footprint of the texture.
+            unsafe {
+                if before != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    list.ResourceBarrier(&[crate::host::transition(texture, before, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 64, Height: 64, Depth: 1, RowPitch: 256 },
+                };
+                list.CopyTextureRegion(
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&readback),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    },
+                    0,
+                    0,
+                    0,
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    },
+                    None,
+                );
+                if before != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    list.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, before)]);
+                }
+            }
+        });
+        // SAFETY: the mapping's own bytes, written by the card's copy.
+        (0..64 * 64).map(|i| unsafe { (read as *const u32).add(i).read_volatile() }).collect()
+    }
+
+    /// A texture placed where another left its texels (a piece of a block
+    /// given out again) reads those until something writes it; made zero
+    /// ahead of the lists ([`to_clear`], [`clear_ahead`]), it reads zero from
+    /// the first list on, and stays in the state it was made in.
+    #[test]
+    fn a_piece_another_texture_used_reads_zero_after_its_clear() {
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        // SAFETY: plain object creation.
+        let (heap, queue) = unsafe {
+            let mut heap: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: 1 << 20,
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    },
+                    &mut heap,
+                )
+                .unwrap();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            (heap.unwrap(), queue)
+        };
+        let place = |state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a live heap, a valid description; textures placed at
+            // the same place alias, as a piece given out again does.
+            unsafe { device.CreatePlacedResource(&heap, 0, &desc(D3D12_RESOURCE_FLAG_NONE), state, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        // The texture that was there before: every texel 0xab.
+        let old = place(D3D12_RESOURCE_STATE_COPY_DEST);
+        let (upload, data) = host.upload_buffer(64 * 256).expect("an upload buffer");
+        // SAFETY: the mapping's own bytes.
+        unsafe { std::ptr::write_bytes(data, 0xab, 64 * 256) };
+        run(device, &queue, |list| {
+            // SAFETY: an open list, live resources, the texture's footprint.
+            unsafe {
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 64, Height: 64, Depth: 1, RowPitch: 256 },
+                };
+                list.CopyTextureRegion(
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&old),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    },
+                    0,
+                    0,
+                    0,
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    },
+                    None,
+                );
+            }
+        });
+        drop(old);
+        let state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let stale = place(state);
+        let left = texels(device, &queue, &stale, state);
+        let dirty = left.iter().filter(|&&t| t != 0).count();
+        println!("texels another texture left in the place: {dirty} of {}", left.len());
+        drop(stale);
+        // The new one, made zero before the list that reads it.
+        let new = place(state);
+        to_clear(&new, state);
+        assert!(clear_waits(&new));
+        assert!(clear_ahead(device, &queue) >= 1);
+        assert!(!clear_waits(&new));
+        let read = texels(device, &queue, &new, state);
+        assert!(read.iter().all(|&t| t == 0), "zero on first read; {} texels not", read.iter().filter(|&&t| t != 0).count());
+        // SAFETY: a plain query.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// A target the host renders to is never cut from a block (blocks hold
+    /// textures that are neither targets nor depth): its memory is the
+    /// system's, which begins as zeros, so a bake that renders into part of
+    /// it leaves the rest zero.
+    #[test]
+    fn a_target_rendered_in_part_is_zero_elsewhere() {
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        let target_desc = desc(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        // SAFETY: a valid description: the pool takes none such.
+        assert!(unsafe { texture(device, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET) }.is_none(), "targets are not cut from blocks");
+        // SAFETY: plain object creation.
+        let (target, queue, rtv) = unsafe {
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &target_desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut made,
+                )
+                .unwrap();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let rtv: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let target = made.unwrap();
+            device.CreateRenderTargetView(&target, None, rtv.GetCPUDescriptorHandleForHeapStart());
+            (target, queue, rtv)
+        };
+        run(device, &queue, |list| {
+            let left = RECT { left: 0, top: 0, right: 32, bottom: 64 };
+            // SAFETY: an open list; the view of a live target.
+            unsafe { list.ClearRenderTargetView(rtv.GetCPUDescriptorHandleForHeapStart(), &[1.0, 0.0, 0.0, 1.0], Some(&[left])) };
+        });
+        let read = texels(device, &queue, &target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let (rendered, rest): (Vec<_>, Vec<_>) = read.iter().enumerate().partition(|(i, _)| i % 64 < 32);
+        assert!(rendered.iter().all(|&(_, &t)| t == 0xff00_00ff), "the bake's part");
+        assert!(rest.iter().all(|&(_, &t)| t == 0), "the rest begins as zeros");
+    }
+    use windows::Win32::Foundation::RECT;
 }

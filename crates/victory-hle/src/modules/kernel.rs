@@ -558,17 +558,25 @@ mod host {
         }
     }
 
+    /// The log's last lines, before the process ends with its threads.
+    fn flush_log() {
+        victory_core::logging::flush(std::time::Duration::from_millis(500));
+    }
+
     pub(super) fn exit(code: i32) -> ! {
+        flush_log();
         // SAFETY: see above.
         unsafe { crt_exit(code) }
     }
 
     pub(super) fn abort() -> ! {
+        flush_log();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        flush_log();
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
     }

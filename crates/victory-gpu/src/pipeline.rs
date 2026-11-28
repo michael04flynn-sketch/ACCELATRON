@@ -75,6 +75,29 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Why its pipelines are left out on purpose, if they are
+    /// (`make::shader_left_out`): asked at its first pipeline.
+    #[cfg(windows)]
+    left_out: OnceLock<Option<&'static str>>,
+    /// The name the title gave it, read out of its container
+    /// ([`crate::insight::shader_name`]), once asked.
+    name: OnceLock<Option<String>>,
+}
+
+impl Shader {
+    /// The name the title gave it, if its container has one
+    /// ([`crate::insight::shader_name`]); read once.
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.get_or_init(|| crate::insight::shader_name(&self.container)).as_deref()
+    }
+
+    /// Its name and hash, else its stage and hash: what the insight lines show.
+    pub(crate) fn label(&self) -> String {
+        match self.name() {
+            Some(name) => format!("{name} ({})", self.hash),
+            None => format!("{} {}", self.stage, self.hash),
+        }
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -82,6 +105,11 @@ impl std::fmt::Debug for Shader {
         write!(f, "{} {}", self.stage, self.hash)
     }
 }
+
+/// Microseconds spent getting shaders' translations: from the cache or
+/// translated, and the look at their console programs (for the telemetry).
+#[cfg(windows)]
+pub(crate) static TRANSLATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
@@ -131,6 +159,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                left_out: OnceLock::new(),
+                name: OnceLock::new(),
             })
         })
         .clone()
@@ -164,6 +195,8 @@ pub(crate) fn twin_of(ms: &Arc<Shader>) -> Arc<Shader> {
                 ambient: None,
                 probe: None,
                 translated: OnceLock::new(),
+                left_out: OnceLock::new(),
+                name: OnceLock::new(),
             })
         })
         .clone()
@@ -187,6 +220,8 @@ pub(crate) fn twin_vertex_of(ms: &Arc<Shader>) -> Arc<Shader> {
                 ambient: None,
                 probe: None,
                 translated: OnceLock::new(),
+                left_out: OnceLock::new(),
+                name: OnceLock::new(),
             })
         })
         .clone()
@@ -230,11 +265,14 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    match &self.twin {
+                    let began = std::time::Instant::now();
+                    let done = match &self.twin {
                         Twin::No => translate(&self.container, false),
                         Twin::Compute => translate(&self.container, true),
                         Twin::Vertex(ms) => translate_vertex_twin(ms),
-                    }
+                    };
+                    TRANSLATE_US.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                    done
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -259,12 +297,17 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        crate::insight::drops::untranslated(&self.hash, e);
+                        catalog::untranslated(&self.hash, e);
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            name = self.name().unwrap_or(""),
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        )
+                    }
                 }
                 done.ok()
             })
@@ -274,6 +317,25 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// Why its pipelines are left out on purpose (`make::shader_left_out`),
+    /// if they are: asked once a shader, not at every pipeline the title
+    /// creates with it (some 60,000 in its first 20 seconds), and logged then.
+    pub(crate) fn left_out(&self) -> Option<&'static str> {
+        *self.left_out.get_or_init(|| {
+            let why = make::shader_left_out(self.stage, &self.hash, &self.container);
+            if let Some(why) = why {
+                tracing::info!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    name = self.name().unwrap_or(""),
+                    why,
+                    "shader left out on purpose: its pipelines are not made, their draws and dispatches are dropped"
+                );
+            }
+            why
+        })
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -708,6 +770,12 @@ struct Pipeline {
     /// One of the passes of [`TRACE_PASSES`] (`VICTORY_RT_TRACE`).
     #[cfg(windows)]
     trace: bool,
+    /// Its draws and dispatches, and its number in this run's pipeline
+    /// catalog ([`catalog`]; `u32::MAX`: not in it).
+    #[cfg(windows)]
+    draws: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(windows)]
+    noted: u32,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -730,14 +798,35 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    // The pipeline bound before it on this thread (the title records each
+    // list on one thread): its neighbour in the frame, for the catalog.
+    #[cfg(windows)]
+    let before = {
+        thread_local!(static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) });
+        LAST.with(|last| last.replace(p.noted))
+    };
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     FIRST_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    catalog::neighbours(before, p.noted);
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
+}
+
+/// A draw, mesh dispatch or dispatch asks for `this` (counted for the
+/// pipeline catalog: one atomic add; a draw without a pipeline is counted
+/// apart, for `crate::pieces`).
+#[cfg(windows)]
+pub(crate) fn drawn(this: This) {
+    if this.is_null() {
+        crate::pieces::without_pipeline();
+        return;
+    }
+    pipeline(this).draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -751,10 +840,56 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// A title pipeline's shaders and where its host pipeline stands
+/// (`make::standing`), for the insight lines; nothing is asked or started.
+#[cfg(windows)]
+pub(crate) fn standing<'a>(this: This) -> Option<(&'a [Arc<Shader>], crate::insight::drops::Standing)> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    Some((&p.shaders, make::standing(&p.host)))
+}
+
+/// Every container the title has handed us so far (the insight lines look
+/// for the programs device method 0x1c8 is handed among them).
+#[cfg(windows)]
+pub(crate) fn every_shader() -> Vec<Arc<Shader>> {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    shaders.iter().flat_map(|s| s.values().cloned()).collect()
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Draws and dispatches asked of pipelines left out on purpose since the
+/// last call (`make::take_left_out`; they are counted as dropped too).
+#[cfg(windows)]
+pub(crate) fn take_left_out() -> u64 {
+    make::take_left_out()
+}
+
+/// Host pipelines made by the driver and loaded from the library so far.
+#[cfg(windows)]
+pub(crate) fn made_and_loaded() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (library::MADE.load(Ordering::Relaxed), library::LOADED.load(Ordering::Relaxed))
+}
+
+/// Microseconds so far: getting shaders' translations, the library's loads,
+/// the driver's compiles, and the workers' making of pipelines in all.
+#[cfg(windows)]
+pub(crate) fn work_us() -> [u64; 4] {
+    use std::sync::atomic::Ordering;
+    [
+        TRANSLATE_US.load(Ordering::Relaxed),
+        library::LOAD_US.load(Ordering::Relaxed),
+        library::MAKE_US.load(Ordering::Relaxed),
+        make::WORK_US.load(Ordering::Relaxed),
+    ]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -765,22 +900,7 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
-                );
-                None
-            }
-        })
-        .collect()
+    make::parse_hashes(value, "VICTORY_SKIP_PIPELINES")
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -851,19 +971,34 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+/// A title pipeline of `shaders` (and `graphics`), created through device
+/// method `method` with root signature `root`.
 fn hand_out(
+    method: u16,
+    root: This,
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    // (The same pipeline made before the title started, if it was:
+    // `preload`.)
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = {
+        let fresh = make::Pending::new(shaders.clone(), graphics);
+        preload::made(fresh.key()).unwrap_or_else(|| Arc::new(fresh))
+    };
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
+    #[cfg(windows)]
+    let (draws, noted) = catalog::note(method, root, &host, &shaders);
+    #[cfg(windows)]
+    crate::pieces::created(method);
+    #[cfg(not(windows))]
+    let _ = (method, root);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -884,6 +1019,10 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         trace,
+        #[cfg(windows)]
+        draws,
+        #[cfg(windows)]
+        noted,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -904,6 +1043,8 @@ pub(crate) extern "system" fn create_graphics(
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
+        0x50,
+        desc.root,
         shaders,
         #[cfg(windows)]
         None,
@@ -914,16 +1055,23 @@ pub(crate) extern "system" fn create_graphics(
 
 /// Device method.
 pub(crate) extern "system" fn create_compute(
-    _: This,
+    this: This,
     desc: *const ComputeHead,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    create_compute_by(0x58, this, desc, iid, out)
+}
+
+/// A compute pipeline the title asked for through device method `method`.
+fn create_compute_by(method: u16, _: This, desc: *const ComputeHead, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
     hand_out(
+        method,
+        desc.root,
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
         None,
@@ -944,7 +1092,13 @@ pub(crate) extern "system" fn create_compute_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    create_compute(this, desc, iid, out)
+    create_compute_by(0x1f0, this, desc, iid, out)
+}
+
+/// Device method 0x218's pipelines, made of their pieces put together as a
+/// container (`crate::device`).
+pub(crate) fn create_compute_from_pieces(this: This, desc: *const ComputeHead, iid: *const Iid, out: *mut This) -> HRESULT {
+    create_compute_by(0x218, this, desc, iid, out)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -1001,6 +1155,7 @@ pub(crate) extern "system" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    let mut root: This = std::ptr::null();
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -1013,6 +1168,10 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if kind == 0 {
+            // SAFETY: the root signature subobject has its pointer at +8.
+            root = unsafe { desc.stream.add(at + 8).cast::<This>().read_unaligned() };
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
@@ -1026,6 +1185,8 @@ pub(crate) extern "system" fn create_stream(
         at += size;
     }
     hand_out(
+        0x2b0,
+        root,
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
@@ -1052,6 +1213,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
+pub(crate) mod catalog;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
@@ -1059,6 +1222,17 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
+#[cfg(windows)]
+pub mod preload;
+
+/// The cache folder the pipeline library, book and catalog live in, once
+/// known (`use_pipeline_cache`).
+#[cfg(windows)]
+pub(crate) fn cache_folder() -> Option<std::path::PathBuf> {
+    library::folder()
+}
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -1086,6 +1260,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    catalog::flush(true);
 }
 
 #[cfg(test)]
