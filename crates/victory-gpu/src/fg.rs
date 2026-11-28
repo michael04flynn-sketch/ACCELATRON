@@ -8,8 +8,9 @@
 //! Each frame XeSS-FG needs the depth buffer, the motion vectors and the camera's constants. They come from
 //! the title's upscaler call, which the host answers with XeSS super resolution (`victory-hle`,
 //! `fidelityfx/xess.rs`): right after its upscaling it tags its depth and motion-vector textures (copied by
-//! XeSS-FG into the same command list: "only now") and the constants with [`tag_frame`], under the id the next
-//! present will carry. With no upscaler call in a frame (a menu, a cut) the frame is presented as it is.
+//! XeSS-FG into the same command list: "only now") and the constants with [`tag_frame`], under the number of the
+//! title's next `Present` call, which is the id the host's presenter carries when it shows that frame (it runs
+//! behind the title's thread). With no upscaler call in a frame (a menu, a cut) the frame is presented as it is.
 //!
 //! `VICTORY_FRAMEGEN=0` keeps the plain swap chain. `VICTORY_FRAMEGEN_FRAMES=<n>` is the most interpolated
 //! frames between two real ones (default 2: three times the frames; 3, the most this hardware supports: four times; 1: twice). The UI is interpolated with the
@@ -19,7 +20,7 @@
 //! helps when that rate is high. See `docs/intel-arc.md`.
 
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HMODULE, HWND};
@@ -133,10 +134,116 @@ struct Fg {
     api: Api,
     handle: Handle,
     xell: Option<Xell>,
-    /// The id the next present carries (tags for it use the same).
-    next_id: AtomicU32,
+    /// The id the last tag call took, and that call's jitter (the bits of its two floats): see [`next_tag_id`].
+    last_tag: AtomicU32,
+    last_jitter: AtomicU64,
     /// Presents whose status was logged.
     logged: AtomicU32,
+    /// What every present's status said.
+    tally: Tally,
+}
+
+/// Frames whose tag calls are remembered (the presenter runs a few frames behind the title's lists).
+const RING: usize = 64;
+
+/// What every present's status said, counted: presents, of them with interpolated frames, ok with none, with a
+/// warning, without inputs, refused for another reason.
+struct Tally {
+    counts: [AtomicU64; 6],
+    /// The last warning and the last other error (their codes, as magnitudes).
+    last_codes: [AtomicU32; 2],
+    /// When the tally is said next (host milliseconds).
+    said: AtomicU64,
+    /// How many tag calls the frames carried, for the last [`RING`] ids: a slot holds `id << 32 | calls`, for the id
+    /// that fell on it last.
+    ring: [AtomicU64; RING],
+    /// Tag calls, those that repeated an id (two upscaler calls with one id), the resources or constants XeSS-FG
+    /// refused, and the calls that took the id after the title's next `Present` (see [`next_tag_id`]).
+    tags: [AtomicU64; 4],
+    /// Presents traced one by one since the title's world began.
+    traced: AtomicU32,
+}
+
+impl Tally {
+    const fn new() -> Self {
+        Self {
+            counts: [const { AtomicU64::new(0) }; 6],
+            last_codes: [const { AtomicU32::new(0) }; 2],
+            said: AtomicU64::new(0),
+            ring: [const { AtomicU64::new(0) }; RING],
+            tags: [const { AtomicU64::new(0) }; 4],
+            traced: AtomicU32::new(0),
+        }
+    }
+
+    /// A tag call for the frame `id`.
+    fn tag(&self, id: u32) {
+        self.tags[0].fetch_add(1, Ordering::Relaxed);
+        let slot = &self.ring[id as usize % RING];
+        let mut now = slot.load(Ordering::Relaxed);
+        loop {
+            let again = (now >> 32) as u32 == id;
+            let calls = if again { (now as u32).saturating_add(1) } else { 1 };
+            match slot.compare_exchange_weak(now, u64::from(id) << 32 | u64::from(calls), Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    if again {
+                        self.tags[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    /// How many tag calls carried the frame `id` (0: none did, or it is older than [`RING`] frames).
+    fn tags_of(&self, id: u32) -> u32 {
+        let now = self.ring[id as usize % RING].load(Ordering::Relaxed);
+        if (now >> 32) as u32 == id { now as u32 } else { 0 }
+    }
+
+    /// Counts the status of the present that just ended. A present with inputs (the title's upscaler call ran this
+    /// frame) shows `frames_presented` above 1; one without (a menu, a cut, a frame the title did not upscale) is
+    /// refused with -14 and shown as it is, which is not a fault.
+    fn count(&self, s: &PresentStatus) {
+        const INCORRECT_INPUT_RESOURCES: i32 = -14;
+        let kind = match s.result {
+            _ if s.frames_presented > 1 => 1,
+            0 => 2,
+            r if r > 0 => {
+                self.last_codes[0].store(r.unsigned_abs(), Ordering::Relaxed);
+                3
+            }
+            INCORRECT_INPUT_RESOURCES => 4,
+            r => {
+                self.last_codes[1].store(r.unsigned_abs(), Ordering::Relaxed);
+                5
+            }
+        };
+        self.counts[0].fetch_add(1, Ordering::Relaxed);
+        self.counts[kind].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counts: [presents, interpolated, ok without, warned, without inputs, refused].
+    fn counts(&self) -> [u64; 6] {
+        std::array::from_fn(|i| self.counts[i].load(Ordering::Relaxed))
+    }
+
+    /// Says the tally, every 30 s.
+    fn say(&self) {
+        let now = crate::host::now_ms();
+        if now < self.said.load(Ordering::Relaxed) {
+            return;
+        }
+        self.said.store(now + 30_000, Ordering::Relaxed);
+        let [presents, interpolated, plain, warned, no_inputs, refused] = self.counts();
+        let [last_warning, last_error] = [0, 1].map(|i| self.last_codes[i].load(Ordering::Relaxed));
+        let [tags, repeated, tag_refused, ahead] = [0, 1, 2, 3].map(|i| self.tags[i].load(Ordering::Relaxed));
+        tracing::info!(
+            presents, interpolated, plain, warned, no_inputs, refused, last_warning, last_error, tags, repeated, tag_refused, ahead,
+            "frame generation so far: presents, of them with interpolated frames, ok without, with a warning, without inputs (-14), refused; tag calls, of them repeating an id, parts of them refused, and given the id after the title's next Present (its lists a frame ahead)"
+        );
+    }
 }
 
 // SAFETY: the library is free-threaded for the calls made here (one present thread, tags from the title's
@@ -290,15 +397,50 @@ pub(crate) fn proxy(
         let enabled = (api.set_enabled)(handle, 1);
         tracing::info!(enabled, frames, width = desc.Width, height = desc.Height, "frame generation: XeSS-FG's swap chain is in use");
         let swap_chain = proxy.cast::<IDXGISwapChain3>().ok()?;
-        let _ = FG.set(Fg { api, handle, xell: xell_state, next_id: AtomicU32::new(1), logged: AtomicU32::new(0) });
+        let _ = FG.set(Fg {
+            api,
+            handle,
+            xell: xell_state,
+            last_tag: AtomicU32::new(0),
+            last_jitter: AtomicU64::new(0),
+            logged: AtomicU32::new(0),
+            tally: Tally::new(),
+        });
         Some(swap_chain)
     }
 }
 
-/// Before the host's `Present`: the id this present carries.
-pub(crate) fn before_present() {
+/// The id a tag call takes. `last` is the id the call before it took, `next_present` the number of the title's next
+/// `Present`, and `new_frame` whether this call is a different frame from the last one (its jitter differs).
+/// Normally the frame being recorded ends with the next `Present`, and that is its id. But the title's lists can run
+/// a frame ahead of its `Present` calls: then the upscaler call of the next frame comes before the `Present` of this
+/// one (counted: 2 tag calls on one id, then none on the next, in about one frame in ten). That second call is the
+/// next frame's: it takes the next id, and so on while the lists stay ahead. When they are back in step the id is the
+/// `Present` number again, which also puts it right after frames with no upscaler call. A third call before the
+/// `Present` (or one with the same jitter: the same frame) repeats an id, and XeSS-FG refuses it.
+fn next_tag_id(last: u32, next_present: u32, new_frame: bool) -> u32 {
+    if last < next_present {
+        next_present
+    } else if last == next_present && new_frame {
+        next_present.wrapping_add(1)
+    } else {
+        last
+    }
+}
+
+/// The id of a frame: the number of the title's `Present` that ends it (the count the title's own thread makes, in
+/// `queue.rs`; the host's presenter runs them later, in the same order, and carries the number with each).
+/// Tags and the present they belong to must carry the same one. They were once numbered by how many presents the
+/// presenter had finished, which is not how far the title's lists had got: the tag calls of two frames then landed on
+/// one id and none on the next (counted: 2 tag calls, then 0, in about one present in six).
+fn frame_id(frame: u64) -> u32 {
+    frame as u32
+}
+
+/// Before the host's `Present` of the title's frame number `frame`: the id this present carries.
+pub(crate) fn before_present(frame: u64) {
     if let Some(fg) = FG.get() {
-        let id = fg.next_id.load(Ordering::Relaxed);
+        let id = frame_id(frame);
         if let Some(x) = &fg.xell {
             for marker in [SIMULATION_START, SIMULATION_END, RENDER_SUBMIT_START, RENDER_SUBMIT_END, PRESENT_START] {
                 // SAFETY: the live XeLL context.
@@ -310,20 +452,28 @@ pub(crate) fn before_present() {
     }
 }
 
-/// After the host's `Present`: the next frame's id, and now and then what the last present did.
-pub(crate) fn after_present() {
+/// After the host's `Present` of the title's frame number `frame`: counts what it did, and now and then says so.
+pub(crate) fn after_present(frame: u64) {
     let Some(fg) = FG.get() else { return };
-    let id = fg.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = frame_id(frame);
     if let Some(x) = &fg.xell {
         // SAFETY: the live XeLL context.
         unsafe { (x.add_marker)(x.context, id, PRESENT_END) };
     }
+    let mut s = PresentStatus::default();
+    // SAFETY: the live context and our structure.
+    let code = unsafe { (fg.api.last_status)(fg.handle, &mut s) };
+    if code >= 0 {
+        fg.tally.count(&s);
+    }
+    // The first presents of the world one by one: which got a tag call, and what XeSS-FG did with it.
+    if crate::frame::world_started() && fg.tally.traced.fetch_add(1, Ordering::Relaxed) < 80 {
+        tracing::info!(id, tags = fg.tally.tags_of(id), frames_presented = s.frames_presented, result = s.result, "frame generation: a present in the world");
+    }
     if id.is_power_of_two() && fg.logged.fetch_add(1, Ordering::Relaxed) < 14 {
-        let mut s = PresentStatus::default();
-        // SAFETY: the live context and our structure.
-        let code = unsafe { (fg.api.last_status)(fg.handle, &mut s) };
         tracing::info!(id, code, frames_presented = s.frames_presented, result = s.result, enabled = s.enabled, "frame generation: the last present");
     }
+    fg.tally.say();
 }
 
 /// Tags the frame about to be presented: its depth and motion-vector textures (host textures in the compute-read
@@ -335,7 +485,22 @@ pub fn tag_frame(list: *mut c_void, depth: *mut c_void, motion: *mut c_void, con
     if list.is_null() || depth.is_null() || motion.is_null() {
         return;
     }
-    let id = fg.next_id.load(Ordering::Relaxed);
+    // The frame being recorded ends with the title's next `Present`: that call's number is the id of its present
+    // (unless the title's lists run a frame ahead of its `Present` calls: [`next_tag_id`]).
+    let next_present = frame_id(crate::queue::frames_called() + 1);
+    let jitter = u64::from(constants.jitter[0].to_bits()) << 32 | u64::from(constants.jitter[1].to_bits());
+    let new_frame = fg.last_jitter.swap(jitter, Ordering::Relaxed) != jitter;
+    let id = loop {
+        let last = fg.last_tag.load(Ordering::Relaxed);
+        let id = next_tag_id(last, next_present, new_frame);
+        if fg.last_tag.compare_exchange(last, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            break id;
+        }
+    };
+    if id != next_present {
+        fg.tally.tags[3].fetch_add(1, Ordering::Relaxed);
+    }
+    fg.tally.tag(id);
     let extent = |r: *mut c_void| -> [u32; 2] {
         // SAFETY: a live host texture the caller holds.
         let d = unsafe { ID3D12Resource::from_raw_borrowed(&r) }.map(|r| unsafe { r.GetDesc() });
@@ -353,15 +518,17 @@ pub fn tag_frame(list: *mut c_void, depth: *mut c_void, motion: *mut c_void, con
         // SAFETY: the live context, an open host list and a texture in the state said.
         let code = unsafe { (fg.api.tag_resource)(fg.handle, list, id, &data) };
         if code < 0 {
+            fg.tally.tags[2].fetch_add(1, Ordering::Relaxed);
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(code, kind, "frame generation: a resource was refused"));
+            SAID.call_once(|| tracing::warn!(code, kind, id, "frame generation: a resource was refused (the first; the tally counts them all)"));
         }
     }
     // SAFETY: the live context and constants of the layout the header gives.
     let code = unsafe { (fg.api.tag_constants)(fg.handle, id, constants) };
     if code < 0 {
+        fg.tally.tags[2].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(code, "frame generation: the constants were refused"));
+        SAID.call_once(|| tracing::warn!(code, id, "frame generation: the constants were refused (the first; the tally counts them all)"));
     }
 }
 
@@ -394,6 +561,57 @@ mod tests {
             assert!((depth(near) - at_near).abs() < 1e-4, "inverted {inverted}: near {}", depth(near));
             assert!((depth(far) - at_far).abs() < 1e-3, "inverted {inverted}: far {}", depth(far));
         }
+    }
+
+    #[test]
+    fn the_tally_sorts_the_statuses() {
+        let tally = Tally::new();
+        let status = |frames_presented, result| PresentStatus { frames_presented, result, enabled: 1 };
+        for s in [status(3, 0), status(3, 0), status(1, 0), status(1, 3), status(1, -14), status(1, -14), status(1, -14), status(1, -5)] {
+            tally.count(&s);
+        }
+        assert_eq!(tally.counts(), [8, 2, 1, 1, 3, 1]);
+        assert_eq!([tally.last_codes[0].load(Ordering::Relaxed), tally.last_codes[1].load(Ordering::Relaxed)], [3, 5]);
+    }
+
+    #[test]
+    fn the_tally_counts_tags_per_present() {
+        let tally = Tally::new();
+        for id in [4, 4, 5] {
+            tally.tag(id);
+        }
+        assert_eq!((tally.tags_of(4), tally.tags_of(5), tally.tags_of(6)), (2, 1, 0));
+        tally.tag(5);
+        assert_eq!(tally.tags_of(5), 2);
+        assert_eq!([0, 1, 2, 3].map(|i| tally.tags[i].load(Ordering::Relaxed)), [4, 2, 0, 0]);
+        // an id a whole ring later takes the slot: the old one is forgotten
+        tally.tag(4 + RING as u32);
+        assert_eq!((tally.tags_of(4), tally.tags_of(4 + RING as u32)), (0, 1));
+    }
+
+    #[test]
+    fn a_tag_takes_the_present_number_or_the_next_one_when_the_lists_run_ahead() {
+        assert_eq!(next_tag_id(0, 5, true), 5, "the first");
+        assert_eq!(next_tag_id(4, 5, true), 5, "a frame after the one before: the next Present's number");
+        assert_eq!(next_tag_id(5, 5, true), 6, "another frame's tag before that Present: the next id");
+        assert_eq!(next_tag_id(5, 5, false), 5, "the same frame again (same jitter): the same id");
+        assert_eq!(next_tag_id(6, 5, true), 6, "already a frame ahead: no more room, the id repeats");
+        assert_eq!(next_tag_id(6, 6, true), 7, "still a frame ahead after the Present 5");
+        assert_eq!(next_tag_id(6, 7, true), 7, "caught up: the Present number again");
+        assert_eq!(next_tag_id(6, 40, true), 40, "after frames with no upscaler call");
+        // a run of frames whose lists stay a frame ahead takes one id each, in step with the Present calls
+        let (mut last, mut ids) = (0, Vec::new());
+        for (present, frame) in [(1, 1), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            last = next_tag_id(last, present, true);
+            ids.push((frame, last));
+        }
+        assert_eq!(ids, [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)], "each frame's tag lands on its own id");
+    }
+
+    #[test]
+    fn a_frame_is_numbered_by_the_title_present_that_ends_it() {
+        assert_eq!(frame_id(1), 1);
+        assert_eq!(frame_id(0x1_0000_0003), 3, "the id wraps like the u32 XeSS-FG takes");
     }
 
     #[test]

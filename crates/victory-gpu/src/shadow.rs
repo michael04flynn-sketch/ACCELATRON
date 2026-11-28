@@ -5877,6 +5877,50 @@ mod window_tests {
     }
 }
 
+/// A page fault's address as the addresses of our buffers are written. The
+/// card tells 48 bits; on the Arc a buffer's `GetGPUVirtualAddress` is
+/// sign-extended from bit 47 (`0xffffb802...`), so the address as told is below
+/// every one of them and no look-up finds anything: the reports of the three
+/// page faults of 2026-11-27 and 28 said "no title memory copy below it", had
+/// an empty "gone there" in the book and were no wiser about what the card
+/// had read. Where none of our addresses has its top bits set (AMD) the
+/// address stays as told.
+pub(crate) fn as_ours(va: u64) -> u64 {
+    let extended = || {
+        let in_use = |gpu: u64| gpu >> 48 == 0xFFFF;
+        BUFFERS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|e| e.shadow.as_deref())
+            .any(|s| in_use(s.gpu))
+            || LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().any(|s| in_use(s.gpu))
+    };
+    sign_extended(va, extended)
+}
+
+/// [`as_ours`]: `va` of 48 bits with bit 47 set becomes the sign-extended
+/// address if `extended` says that is how ours are written (asked only then).
+fn sign_extended(va: u64, extended: impl FnOnce() -> bool) -> u64 {
+    if va & (1 << 47) != 0 && va >> 48 == 0 && extended() { va | (0xFFFF << 48) } else { va }
+}
+
+#[cfg(test)]
+mod fault_address_tests {
+    use super::sign_extended;
+
+    #[test]
+    fn a_48_bit_address_is_written_as_ours_are() {
+        // The page fault of run 20261128-093300 and the address of one of its buffers.
+        assert_eq!(sign_extended(0xb805_2da8_5000, || true), 0xffff_b805_2da8_5000);
+        // Ours not sign-extended (AMD): as told.
+        assert_eq!(sign_extended(0xb805_2da8_5000, || false), 0xb805_2da8_5000);
+        // Below bit 47, or already wider: never changed, and ours not asked.
+        assert_eq!(sign_extended(0x0000_8000_0000, || unreachable!()), 0x0000_8000_0000);
+        assert_eq!(sign_extended(0xffff_b805_2da8_5000, || unreachable!()), 0xffff_b805_2da8_5000);
+    }
+}
+
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {

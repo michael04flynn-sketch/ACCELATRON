@@ -2970,6 +2970,11 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // A ray-tracing or light-probe pass that does not run in this frame (`VICTORY_RT_TRACE`).
+        if crate::pipeline::trace_skipped(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4247,6 +4252,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            return false;
+        }
+        // A ray-tracing or light-probe pass that does not run in this frame (`VICTORY_RT_TRACE`).
+        if crate::pipeline::trace_skipped(self.pipeline as This) {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {

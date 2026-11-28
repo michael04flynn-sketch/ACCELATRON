@@ -95,8 +95,81 @@ $experiments = [ordered]@{
     # XeSS super resolution without frame generation (the plain swap chain)
     'xess-nofg'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_FRAMEGEN = '0' } }
     # Smaller windows of title memory on the PC's side (shadow.rs): root views read from their address to the end of
-    # their 4 MiB cell, so a window held what lies below the lowest address ever asked for too (1.9 GB of 2.6 GB in the world)
+    # their 4 MiB cell, so a window held what lies below the lowest address ever asked for too (1.9 GB of 2.6 GB in the world).
+    # xess-tails (both settings) ran once: a page fault in a freed 1 MiB window 60 s into the world (docs/intel-arc.md);
+    # xess-kb1024 is the grid alone, to tell which of the two it was.
     'xess-tails'     = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOW_KB = '1024' } }
+    'xess-kb1024'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_WINDOW_KB = '1024' } }
+    # Where the time goes with XeSS and frame generation on: the stacks of the busiest threads every 20 ms between second
+    # 240 and 300 (the world starts 45 to 110 s in: run with -Seconds 320), counted into logs\profile-xess.txt; read it with
+    # scripts\profile-report.py (it names the host's functions from the build's .pdb)
+    'xess-profile'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_PROFILE = '240,300,20,{logs}\profile-xess.txt' } }
+    # The chain of work and waits behind 4 presents from second 200 on (victory-gpu timeline.rs: a Chrome trace and a .txt
+    # summary in logs\; wraps the title's waits for the whole run, so it slows it a little)
+    'xess-timeline'  = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TIMELINE = '200,4,{logs}\timeline-xess.json' } }
+    # Switches the host's code documents as measured on other machines and leaves off (host.rs, list/thin.rs, cores.rs):
+    # a small fill of upload memory goes on without waiting for flights that cannot have written it (mode 2: no shader wrote
+    # that page in the last 600 frames); the relay's fetches over the card's copy queue; list calls only written down and
+    # translated by threads of ours; the submitting thread alone on a fast core; no thread asked onto the fast cores
+    # VIctory-NVIDIA's launcher settings (scripts/play.ps1 there, README "26-30 fps on an RTX 5070"; same as nv-all)
+    # with XeSS; the second without keeping the card's clocks up (VICTORY_CARD_AWAKE)
+    'xess-nv'        = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1' } }
+    'xess-nv-noawake' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_SHOW_AFTER = '1'; VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1' } }
+    # The title's page mappings (victory-hle xmem.rs; the streaming log's M lines: per second what its mapping calls cost):
+    # in the world a map or an unmap system call took 1 to 2 ms (the process's one address-space lock, shared with the
+    # write guards' protection changes) and 8 threads map a group of pages side by side by default; the NVIDIA
+    # launcher has one. 'auto' is 1 while mapping takes little of the time, 16 while it is what streaming waits for.
+    'xess-map1'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1' } }
+    # page-mapping copies that map a run of consecutive pages in one view (after one mapping thread: the runs are
+    # taken where the copies are mapped by the caller), with the copies' pages and runs counted in the streaming log
+    'xess-maprun'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1' } }
+    # the GPU's time by pipeline and kind of command (a timing run: every list waited for on its own, no relay), to see
+    # what the card spends a frame on
+    'xess-gputiming' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_GPU_TIMING = '1' } }
+    # the title's renderer patches (README "Renderer patches"), each alone and all five
+    'xess-portguard' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_PORT_GUARD = '1' } }
+    'xess-ports'     = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_PORT_CONSTANTS = '1'; VICTORY_PORT_DESCRIPTORS = '1'; VICTORY_PORT_CBV = '1'; VICTORY_PORT_GUARD = '1'; VICTORY_PORT_JOURNAL = '1' } }
+    # the six ray-tracing and light-probe compute passes that cost most in the per-command timing run (66 of the 158 ms of
+    # noted card time a frame; names from the title's shader archive: Primary_GatherVBuffer, IrradianceCache_GatherVBuffer,
+    # ScreenProbes_TraceRays_RayBinning_BVH, sr_tracing RaytraceVBuffer, IrradianceCache_ShadowTrace, GatherAlphaVBuffer) are
+    # dropped, on top of one mapping thread and runs of pages: the frame's gain and what the picture loses
+    'xess-maprun-skiprt'         = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1'; VICTORY_SKIP_PIPELINES = '3592426e3e9142d8,f22a76fcb967ee59,b58eb3ca6ee46427,6d7fe7745ab9c6d8,f607780aa8e502d0,36f04a4ed0ad1d9b' } }
+    # the same with the stand-in for the indirect light (`VICTORY_AMBIENT=1`, ambient.rs)
+    'xess-maprun-skiprt-ambient' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1'; VICTORY_AMBIENT = '1'; VICTORY_SKIP_PIPELINES = '3592426e3e9142d8,f22a76fcb967ee59,b58eb3ca6ee46427,6d7fe7745ab9c6d8,f607780aa8e502d0,36f04a4ed0ad1d9b' } }
+    # the launcher's mapping settings since 2026-11-28 are one thread and runs of pages (play-intel-lowmem.ps1); this is the
+    # way before it, eight threads and a view a page, for comparisons with the runs of that morning
+    'xess-map8'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '8'; VICTORY_MAP_RUNS = '0' } }
+    # the same six passes through their own switch (VICTORY_RT_TRACE, any build): every 4th frame, and never (what
+    # xess-maprun-skiprt did through the diagnostics build's list of hashes: the control for the switch)
+    'xess-maprun-rt4' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1'; VICTORY_RT_TRACE = '4' } }
+    'xess-maprun-rt0' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = '1'; VICTORY_MAP_RUNS = '1'; VICTORY_RT_TRACE = '0' } }
+    # every buffer of ours is kept alive for 20 s after it was made (VICTORY_GRAVEYARD): the page-fault stops of
+    # 2026-11-28 came 3.5 to 9 s after the buffer at the address went; a stop with this on names the buffer as alive
+    'xess-graveyard' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_GRAVEYARD = '20' } }
+    # the dispatch of compute shader b0fc38d36f25b863 (512 groups, 17 ms a frame on average in the per-command timing run,
+    # 57 to 67 ms in single lists) is dropped: what the frame gains, and whether the title goes on (a test, not a fix:
+    # what the shader does for the title is not known)
+    'xess-skipb0fc'  = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_SKIP_PIPELINES = 'b0fc38d36f25b863' } }
+    # as xess-gputiming, with a text and a timestamp for every command (device-removed data on full): the log's "the card's
+    # time by command (timing run)" lines say which pipelines and kinds of command the card spends a frame on
+    'xess-gputiming-full' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_GPU_TIMING = '1'; VICTORY_D3D12_DRED = 'full' } }
+    # one run that measures both sides in the same scene: every 25 s the guard port goes on or off, and the log's "A/B phase"
+    # lines say each phase's mean, median and p90 frame (crate::ab)
+    'xess-ab-guard'  = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_AB = '25,VICTORY_PORT_GUARD' } }
+    # no once-a-second sweeps of host copies (to see whether they have to do with the mapping calls' slow stretches or the page faults)
+    'xess-nosweep'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_SWEEP = '0' } }
+    # the host keeps 5 GB of RAM free instead of 2.5 when it works out the card's budget: the world runs with 1.3 to 1.9 GB
+    # free and Windows compressing memory (a "Memory Compression" process of 0.7 to 1 GB), and the mapping calls have stretches
+    # of 1 to 5 ms a call; does less paging end them?
+    'xess-reserve5g' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_UMA_RESERVE_MB = '5120' } }
+    # the profile of the late stretch (seconds 140 to 220 of the run), where those stretches begin in most runs
+    'xess-profile-late' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_PROFILE = '140,220,20,{logs}\profile-xess-late.txt' } }
+    'xess-mapauto'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_MAP_THREADS = 'auto' } }
+    'xess-fill2'     = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_FILL_TITLE = '2' } }
+    'xess-relaycopy' = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_RELAY_COPY = '1' } }
+    'xess-thin'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_THIN = '1' } }
+    'xess-lane'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_LANE_CORE = '1' } }
+    'xess-cores0'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_FAST_CORES = '0'; VICTORY_FAST_WIDE = '0' } }
     'xess-tex512'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '512' } }
     'xess-tex1024'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '1024' } }
     'bvh'            = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1' } }

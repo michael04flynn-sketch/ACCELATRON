@@ -129,6 +129,75 @@ pub(crate) fn note_draws(total: u64) {
     }
 }
 
+/// Upper edges of the frame lengths the world's frames are counted in, in milliseconds (one more band, open).
+const LENGTH_EDGES_MS: [u64; 8] = [40, 70, 100, 150, 250, 400, 700, 1200];
+
+/// The world's frames (a title `Present` to the next) by length: the counts of the bands, then the microseconds spent in
+/// them.
+static LENGTHS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// Which band a frame of `ms` milliseconds is in.
+fn length_band(ms: u64) -> usize {
+    LENGTH_EDGES_MS.iter().position(|&edge| ms < edge).unwrap_or(LENGTH_EDGES_MS.len())
+}
+
+/// At each title `Present`: counts the frame it ends if the world has begun, and says the counts every 30 s. The mean of
+/// a few seconds' frame lines hides that a few long frames can be most of the time (a frame of a second among frames of
+/// 100 ms): this is counted by the time spent in frames of each length, since the world began.
+pub(crate) fn note_present() {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static LAST_AT: AtomicU64 = AtomicU64::new(0);
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1;
+    let last = LAST_AT.swap(now, Ordering::Relaxed);
+    if !world_started() || last == 0 {
+        return;
+    }
+    let us = now.saturating_sub(last);
+    let band = length_band(us / 1000);
+    LENGTHS[band].fetch_add(1, Ordering::Relaxed);
+    LENGTHS[9 + band].fetch_add(us, Ordering::Relaxed);
+    let said = SAID_AT.load(Ordering::Relaxed);
+    if now >= said + 30_000_000 && SAID_AT.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() && said != 0 {
+        say_lengths();
+    }
+}
+
+/// Says [`LENGTHS`]: frames, mean, and per band the frames and the share of the time.
+fn say_lengths() {
+    let counts: Vec<u64> = (0..9).map(|i| LENGTHS[i].load(Ordering::Relaxed)).collect();
+    let times: Vec<u64> = (9..18).map(|i| LENGTHS[i].load(Ordering::Relaxed)).collect();
+    let (frames, micros) = (counts.iter().sum::<u64>(), times.iter().sum::<u64>());
+    if frames == 0 || micros == 0 {
+        return;
+    }
+    let mut bands = String::new();
+    for i in 0..9 {
+        let name = match i {
+            0 => format!("<{}", LENGTH_EDGES_MS[0]),
+            8 => format!(">={}", LENGTH_EDGES_MS[7]),
+            _ => format!("{}-{}", LENGTH_EDGES_MS[i - 1], LENGTH_EDGES_MS[i]),
+        };
+        bands.push_str(&format!(" {name} ms: {} ({:.0} % of the time),", counts[i], 100.0 * times[i] as f64 / micros as f64));
+    }
+    let mean_ms = micros as f64 / frames as f64 / 1000.0;
+    // The band that holds the middle of the time: half of the world's time was spent in frames up to this long.
+    let mut running = 0;
+    let half = (0..9).find(|&i| {
+        running += times[i];
+        running * 2 >= micros
+    });
+    tracing::info!(
+        frames,
+        seconds = micros as f64 / 1e6,
+        mean_ms = format!("{mean_ms:.1}"),
+        fps = format!("{:.2}", 1000.0 / mean_ms),
+        half_of_the_time_in_frames_under_ms = half.map_or(0, |i| LENGTH_EDGES_MS.get(i).copied().unwrap_or(2000)),
+        "the world's frames by length since it began:{}",
+        bands.trim_end_matches(',')
+    );
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {
@@ -332,6 +401,13 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_lengths_fall_in_bands() {
+        assert_eq!([0, 39, 40, 99, 100, 149, 150, 249].map(length_band), [0, 0, 1, 2, 3, 3, 4, 4]);
+        assert_eq!([250, 699, 700, 1199, 1200, 60_000].map(length_band), [5, 6, 7, 7, 8, 8]);
+        assert_eq!(LENGTHS.len(), 2 * (LENGTH_EDGES_MS.len() + 1));
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {

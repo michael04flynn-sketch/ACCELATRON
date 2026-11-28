@@ -388,6 +388,118 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     rests: 0,
 });
 
+/// The title's ray-tracing and light-probe compute passes that cost most on
+/// the Arc, by the hash the log names a shader by: in the per-command timing
+/// run of 2026-11-28 (`xess-gputiming-full`) these six took 66 of the 158 ms of
+/// noted card time a frame, each less than once a frame with single runs of 46
+/// to 705 ms. The names are the title's shader archive's (version 1.0.2.1;
+/// `victory.exe translate --list shaders.rpf`). `VICTORY_RT_TRACE` is the
+/// switch that drops them on some or all frames.
+#[cfg(windows)]
+const TRACE_PASSES: [&str; 6] = [
+    // indirect_light_probes:CS_Primary_GatherVBuffer_WithFar
+    "3592426e3e9142d8",
+    // indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "f22a76fcb967ee59",
+    // indirect_light_probes:CS_IrradianceCache_GatherVBuffer_WithFar
+    "b58eb3ca6ee46427",
+    // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "6d7fe7745ab9c6d8",
+    // indirect_light_probes:CS_IrradianceCache_ShadowTrace_WithFar
+    "f607780aa8e502d0",
+    // indirect_light_probes:CS_GatherAlphaVBuffer_WithFar
+    "36f04a4ed0ad1d9b",
+];
+
+/// Whether `shaders` are one of the [`TRACE_PASSES`].
+#[cfg(windows)]
+fn of_trace(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| TRACE_PASSES.contains(&s.hash.as_str()))
+}
+
+/// `VICTORY_RT_TRACE`: how many frames pass between two runs of the
+/// [`TRACE_PASSES`]. Unset or 1: none, every frame runs them, as the title
+/// asks. 2 or more: every nth frame only, and the frames between show what the
+/// last one made (the title's light probes and screen probes are kept from
+/// frame to frame). `0` or `off`: never. The passes trace rays through the
+/// structures the console's builder makes (`VICTORY_RT_LEVEL`,
+/// `VICTORY_BVH_BUILDER`), which here are missing or old on most frames, so
+/// most of their time is spent walking what is not there: 4 runs of 245 s with
+/// them dropped on every frame took the world from 5.94 to 6.94 frames a
+/// second (docs/intel-arc.md). What the picture loses in play is not known:
+/// the runs never left the title's opening sequence.
+#[cfg(windows)]
+fn trace_every() -> u32 {
+    static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = parse_trace_every(std::env::var("VICTORY_RT_TRACE").ok().as_deref());
+        if every != 1 {
+            tracing::info!(
+                every,
+                passes = TRACE_PASSES.len(),
+                "ray-tracing and light-probe passes run on every nth frame only (VICTORY_RT_TRACE; 0: never)"
+            );
+        }
+        every
+    })
+}
+
+/// [`trace_every`] of the switch's text.
+#[cfg(windows)]
+fn parse_trace_every(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => 1,
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("never") => 0,
+        Some(v) => v.parse().unwrap_or(1),
+    }
+}
+
+/// Whether frame `frame` is one that does not run the passes when they run
+/// every `every` frames.
+#[cfg(windows)]
+fn trace_rests(every: u32, frame: u64) -> bool {
+    every == 0 || (every > 1 && !frame.is_multiple_of(u64::from(every)))
+}
+
+/// Whether the title's pipeline `this` is a trace pass that does not run in
+/// this frame (`VICTORY_RT_TRACE`).
+#[cfg(windows)]
+pub(crate) fn trace_skipped(this: This) -> bool {
+    let every = trace_every();
+    every != 1 && !this.is_null() && pipeline(this).trace && trace_rests(every, crate::frame::current())
+}
+
+#[cfg(all(windows, test))]
+mod trace_tests {
+    use super::{parse_trace_every, trace_rests};
+
+    #[test]
+    fn the_switch_reads_as_documented() {
+        assert_eq!(parse_trace_every(None), 1);
+        assert_eq!(parse_trace_every(Some("")), 1);
+        assert_eq!(parse_trace_every(Some("1")), 1);
+        assert_eq!(parse_trace_every(Some("4")), 4);
+        assert_eq!(parse_trace_every(Some(" 2 ")), 2);
+        assert_eq!(parse_trace_every(Some("0")), 0);
+        assert_eq!(parse_trace_every(Some("off")), 0);
+        assert_eq!(parse_trace_every(Some("OFF")), 0);
+        assert_eq!(parse_trace_every(Some("never")), 0);
+        // What is not a number leaves the title's frames as they are.
+        assert_eq!(parse_trace_every(Some("often")), 1);
+    }
+
+    #[test]
+    fn the_passes_run_on_every_nth_frame_only() {
+        // Every frame: never rests.
+        assert!((0..8).all(|f| !trace_rests(1, f)));
+        // Every 4th: runs on 0, 4, 8.
+        let runs: Vec<u64> = (0..9).filter(|&f| !trace_rests(4, f)).collect();
+        assert_eq!(runs, vec![0, 4, 8]);
+        // Never.
+        assert!((0..8).all(|f| trace_rests(0, f)));
+    }
+}
+
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
@@ -482,17 +594,18 @@ pub(crate) fn builder_runs() -> bool {
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static CALLS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
     // (what it did, said every 30 s: calls that ran, calls that rested for memory, calls skipped by the level)
-    let say = |free_mb: u64| {
+    let say = || {
         let now = crate::host::now_ms();
         if now >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
             SAID.store(now + 30_000, std::sync::atomic::Ordering::Relaxed);
             let [ran, rested, skipped] = [0, 1, 2].map(|i| CALLS[i].load(std::sync::atomic::Ordering::Relaxed));
+            let free_mb = crate::host::available_physical_ram().map_or(0, |f| f >> 20);
             tracing::info!(ran, rested, skipped, free_mb, floor_mb = floor >> 20, "the ray-tracing structure builder so far: calls that ran, rested for lack of free RAM, skipped by the level");
         }
     };
     if floor > 0 && let Some(free) = crate::host::available_physical_ram() && free < floor {
         CALLS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        say(free >> 20);
+        say();
         return false;
     }
     // The level: one frame in so many (all of a frame's stages, or none).
@@ -508,7 +621,7 @@ pub(crate) fn builder_runs() -> bool {
     }
     if b.whole {
         CALLS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        say(0);
+        say();
         return true;
     }
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
@@ -592,6 +705,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the passes of [`TRACE_PASSES`] (`VICTORY_RT_TRACE`).
+    #[cfg(windows)]
+    trace: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -751,6 +867,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let trace = of_trace(&shaders);
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -764,6 +882,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        trace,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

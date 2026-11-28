@@ -6244,9 +6244,15 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let told = fault.PageFaultVA;
+                // As our buffers' addresses are written (the Arc's are sign-extended),
+                // or no look-up below finds what lies there.
+                let va = crate::shadow::as_ours(told);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {told:#x}"));
+                if va != told {
+                    text.push_str(&format!(" (as our buffers' addresses are written: {va:#x})"));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -10011,9 +10017,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            crate::fg::before_present();
+            crate::fg::before_present(frame);
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            crate::fg::after_present();
+            crate::fg::after_present(frame);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 // The panel is a display aid: a failure in it must not end the run (a panic here

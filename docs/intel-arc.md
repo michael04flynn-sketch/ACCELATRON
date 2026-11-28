@@ -679,8 +679,8 @@ cargo test -p victory-gpu --test xess_probe -- --ignored --nocapture`; SDK 3.0.2
 signed by Intel Corporation, not in this repository): on the Arc B390 with driver 32.0.101.8724 super resolution
 2.0.2 makes a context (result 0) and `xessIsOptimalDriver` says 0 (the driver is the one it wants); low latency
 1.3.2 makes a context; frame generation 1.3.1 makes its context (result 0: not the "old driver" warning 2) and
-accepts XeLL as its latency reduction. So no driver update is needed for XeSS to start here. Nothing is drawn by
-it yet. How it would connect: super resolution at the host's FidelityFX hook (`fidelityfx.rs` already sees the
+accepts XeLL as its latency reduction. So no driver update is needed for XeSS to start here. (At that point nothing
+was drawn by it; both connections below are made now, see the next section.) How it connects: super resolution at the host's FidelityFX hook (`fidelityfx.rs` already sees the
 title's upscale dispatch with colour, depth, motion vectors, jitter and the camera's field of view, near and far);
 frame generation through its proxy `IDXGISwapChain4` (it needs motion vectors, depth, jitter and the view and
 projection matrices per frame: the projection can be rebuilt from the field of view and the aspect, the view
@@ -688,8 +688,426 @@ matrix is not in the dispatch). **A frame is CPU-bound at 200 to 330 ms with the
 frame generation would show more frames of the same 3 to 5 a second, with the delay of the base rate: speed comes
 first.**
 
-**What is not done**: the ray-tracing structure builder (the `bvh` and `bvh-quarantine` sweep experiments exist and
-have not been run), XeSS in the host, the CPU-side speed work.
+**What was not done at this point** (all but the last are done now, see the next section): the ray-tracing structure
+builder, XeSS in the host, frame generation; the CPU-side speed work is still not done.
+
+## XeSS, frame generation, ray tracing, memory and saves (2026-11-27, evening)
+
+One machine: Core Ultra X9 388H, 31 GB, Arc B390, driver 32.0.101.8724. Game logs in `logs\` are named by their start
+time; the sweep tables' file names (`sweep-*.txt`) are their end times, minutes after the log's.
+
+### The runs
+
+| Log | What it had | Total s | Result |
+|---|---|---|---|
+| 173334, 173803 | ray-tracing builder every frame, no RAM floor | 207, 362 | ended by the sweep's timer |
+| 174439 | the same | 362 | **ran the PC out of memory 296 s into the world** (`0x8007000E` in a host state prelude, 1.6 s a frame, free RAM 0.0): the floor exists because of this run |
+| 180047 | XeSS super resolution (no frame generation yet) | 171 | ended by the timer |
+| 180750 | XeSS + the frame-generation swap chain with XeLL given but not in low-latency mode (enabling was refused, -15) | 251 | **page fault** 244 s in, inside freed host memory (below) |
+| 181343 | XeSS, frame generation off | 356 | ended by the timer |
+| 182008 | FSR (no XeSS folder) | 367 | ended by the timer |
+| 182645, 183740, 190556 | XeSS + frame generation (XeLL in low-latency mode) | 414, 426, 346 | ended by the timer |
+| 191918 | the same with `VICTORY_WINDOW_TAILS=1`, `VICTORY_WINDOW_KB=1024` | 110 | **page fault** 94 s in, inside freed host memory |
+| 192739 | the final defaults of this section | 392 | ended by the timer, no failure line in the log |
+| 193606 | the same with `VICTORY_WINDOW_KB=1024` (the grid alone) | 363 | ended by the timer, no failure line in the log |
+| 194543 | the final defaults, frame generation traced (tags numbered by the presenter's count) | 352 | ended by the timer, no failure line |
+| 195256 | tags numbered by the title's `Present` count | 365 | ended by the timer, no failure line |
+| 200231 | the same plus the rule for lists a frame ahead (the build that is pushed) | 378 | ended by the timer, no failure line |
+
+Two of ten runs with the frame-generation swap chain in use stopped on a GPU page fault whose address lay inside host
+memory that had been freed: "list scratch" buffers and a window of title memory (a 4 MiB one in 180750, a 1 MiB one in
+191918). The stuck lists held only compute pipelines (21 and 32 of them, 15 in both; among them `093c64546c55554e`, the
+compute twin of a mesh program). The 1 MiB windows were therefore **not** shown to be the cause, though 191918 had
+them. It is not known what holds a GPU address into freed memory; it is a new kind of stop (the earlier mesh stops
+named no address). The first fault was before XeLL was in low-latency mode, so with the final frame-generation setup it
+is one fault in nine runs; eight runs that ended by their timers do not say it is gone.
+
+### Intel XeSS super resolution
+
+`victory-hle/src/modules/fidelityfx.rs` answers the title's FidelityFX calls and `fidelityfx/xess.rs` implements the five
+functions it uses on `libxess.dll` (create, destroy, configure, query, dispatch). Two things the first runs taught:
+the first dispatch returned -4 because the responsive-mask flag was set with no mask (the flag is not set now), and the
+title **divided by zero** (`div [rdi+0x10c]`) because the provider did not answer the queries for the jitter phase count
+(0x10004) and offset (0x10005): both are answered now, and an unanswered query kind is logged. 1280x720 to 1920x1080
+in quality mode; the captured frames show clean ground, legible signs and proper lens flares. The SDK is Intel's own
+download (`github.com/intel/xess`, version 3.0.2, DLLs signed by Intel Corporation); it is not in the repository and
+`VICTORY_XESS_DIR` names its `bin` folder.
+
+### Frame generation
+
+`crates/victory-gpu/src/fg.rs` loads `libxess_fg.dll` and `libxell.dll` and makes the host's swap chain through XeSS-FG's
+proxy (`IDXGISwapChain4`). XeSS-FG refuses to enable (result -15) unless XeLL, Intel's low-latency library, is in
+low-latency mode, and it needs XeLL's markers around every frame (simulation, render submit, present); without
+them the card faulted (180750). The title's upscaler call carries the depth and motion-vector textures, which the host
+tags with the id of the next present, "only now" (XeSS-FG copies them into the same command list), and the constants:
+the jitter, the motion-vector scale, the field of view, near and far (the projection is rebuilt from them; the view
+matrix is the identity, the call has none). A frame with no upscaler call (a menu, a cut) is presented as it is: result
+-14 with one frame presented is that case, not a fault.
+
+The default is 3x (`VICTORY_FRAMEGEN_FRAMES=2` interpolated frames), a notch below the 4x the hardware supports
+(`-FrameGen 4x`; 3 frames). With 3 to 5 computed frames a second it shows more frames of them with the delay of the
+computed rate.
+
+**How often a frame is interpolated** was first sampled only at present ids that are powers of two (ten samples a run:
+`frames_presented=3 result=0` once, `-14` in most, a `result=3` warning once, "too few frames"; one depth tag refused
+with -9, operation in progress, in each run: it is logged once). So the status of every present is counted now and the
+counts are logged every 30 s (`frame generation so far: presents, of them with interpolated frames, ok without, with a
+warning, without inputs (-14), refused`). The counts of run 193606 (frame generation at its defaults, 363 s in all): the
+front end made 1,041 presents with no inputs (it runs at 60 frames a second and the title's upscaler is not called
+there); of the 972 presents after the world began, **707 (73 %) were shown with interpolated frames**, 148 (15 %) got
+the warning `result=3` (`WARNING_TOO_FEW_FRAMES`: the present before them had no inputs, so there was nothing to
+interpolate from) and 117 (12 %) had no inputs (frames in which the title called no upscaler), and none was refused. The
+share rises over the run: about half of the first minute's presents, three in four after, and 90 of the last 102.
+With the title's frame time at 200 to 300 ms that is, by the counts, three times 3 to 5 computed frames a second (the
+rate on the screen was not measured).
+
+**Why a quarter of the presents were not interpolated: the tags and the presents were numbered by different counters.**
+The next build counted the tag calls per present and logged the first 80 presents of the world one by one (`a present
+in the world`: the id, how many tag calls it got, `frames_presented`, `result`). Run 194543: of those 80 presents 14 got
+no tag call and **14 got two**; every present after one with none had `result=3`; over the whole run there were 1,157
+tag calls, 141 of them (12 %) repeating the id before them, and 143 world presents (12 %) with no inputs. So the title
+does upscale nearly every frame; its tags were landing on the wrong id. The cause: the id of the tags (and of the
+present) was the number of presents the host's presenter had finished, but the title's lists, and the upscaler call in
+them, are translated ahead of the presenter, which runs behind the title's thread; when the distance between them
+shrinks by a frame two frames get one id, and when it grows an id gets none. It also means the depth and motion vectors
+under an id could have belonged to the frame beside the one that was shown (not measured). The first fix numbers both
+by the title's own `Present` counter (`queue::frames_called()`): a tag call is for the frame that ends with the
+title's next `Present` (`frames_called() + 1`), and the presenter is handed the number of the call it shows. Run
+195256 with it (365 s in all): of the 1,201 presents after the world began, 945 (79 %) were interpolated, 148 (12 %)
+warned and 108 (9 %) had no inputs; 109 of 1,202 tag calls (9 %) still repeated an id. What was left was the same
+pair, two calls on one id and none on the next: the title's lists run a frame ahead of its `Present` calls (the
+upscaler call of the next frame comes before the `Present` of the one before). With the lists a frame ahead all the
+time the first fix would give every tag the id of the frame before it (one tag per id, so the counts look healthy
+and the id is one too early); the pairs are only the changes between the two states. The second fix
+(`next_tag_id`) gives a call that comes while the id of the next `Present` is already taken the id after it, when its
+jitter differs from the last call's (a different frame; the same jitter is the same frame again and still repeats
+the id), and the ids go back to the `Present` number as soon as the lists are back in step. The new counter `ahead`
+says how often that was: 449 of 564 tag calls in the first 220 s of run 200231, so in the world the lists were
+ahead most of the time. This makes the association exact **if the first upscaler call after the front end was
+recorded after the title's `Present` before it**; a title that records two frames ahead there would leave every
+id one frame early, and the counts cannot show that (the exact method, stamping the lists at the title's
+`ExecuteCommandLists` and giving the `Present` the stamp of the lists run since the last one, is not built). Unit
+tests pin the numbering, the per-frame tag count and the rule; the totals of run 200231 are below.
+
+**Result, the three numberings side by side** (the share of the presents after the world began that were shown with
+interpolated frames): presenter's count 72 % (194543; 73 % in 193606), title's `Present` count 79 % (195256), with
+the rule for lists a frame ahead **96 %** (200231, 378 s in all, no failure line). Run 200231 in detail: of the 1,134
+presents after the world began 1,086 (96 %) were interpolated, 47 (4 %) got the `result=3` warning and 1 had no
+inputs; 1,135 tag calls, 910 of them (80 %) given the id after the `Present`, 1 repeating an id, 2 resource calls
+refused. Of its first 80 world presents 78 got exactly one tag call. The warnings left (4 %) are not explained.
+What this does not show: how the interpolated frames look (the host's capture reads the title's own frame, not the
+swap chain's output, so as far as the code shows it does not see the interpolated ones), and the rate on the screen.
+
+### Ray tracing
+
+The console's structure builder is on by default on Intel (53 programs, all with host pipelines). Levels:
+`VICTORY_RT_LEVEL=low` (the default: one frame in 4; `medium` every 2nd, `high` every frame, or a number),
+`VICTORY_BVH_BUILDER=0` for none. It rests while the PC has less than `VICTORY_BVH_MIN_FREE_MB` free (default 512):
+with no floor 174439 ran out of memory, and floors of 1 to 1.5 GB made it rest nearly all the time because free RAM in
+the world is 0.2 to 1 GB. The log counts every 30 s what it did. In 192739, at its end: 40,666 calls ran, 112,453
+rested for lack of free RAM and 129,395 were skipped by the level: it rested for about 40 % of its calls, and ran on a
+quarter of the frames in between. So ray tracing is working, and it is limited by the same thing as the textures:
+free RAM.
+
+### Memory
+
+On this kind of GPU the card's budget is `min(system, usage + free - reserve)`: with free RAM of 0.2 to 1.5 GB, under any
+safe reserve (2.5 GB in the Balanced profile), the budget equals what the process already uses. So a smaller reserve gives no
+more textures (1,536 MB was tried: no change), and more textures need a smaller process or more free RAM. What was changed:
+the texture size floor on shared memory is 512 px (it was 256), the texture pool takes blocks of 32 MiB on shared memory
+(`VICTORY_POOL_BLOCK_MB`; 64 MiB before), the Balanced room is 88 % and the reserve 2,560 MB, and the preload reads the
+last run's file ranges ahead.
+
+The last `memory:` line of a run (private memory; host copies of title memory alive, of them windows outside buffers;
+textures that waited for memory):
+
+| Log | Private | Host copies of title memory | Windows | Waited |
+|---|---|---|---|---|
+| 174439 (before the memory commit, 18:37) | 23,035 MB | 5,397, 5,084 MB | 731, 3,056 MB | 26,028 |
+| 181343 (before) | 21,441 MB | 5,069, 4,330 MB | 705, 2,908 MB | 28,510 |
+| 182645 (before) | 20,782 MB | 5,418, 4,302 MB | 765, 3,196 MB | 24,666 |
+| 183740 (after) | 20,255 MB | 4,569, 4,021 MB | 633, 2,612 MB | 17,170 |
+| 190556 (after) | 21,041 MB | 5,482, 4,448 MB | 748, 3,088 MB | 21,031 |
+| 192739 (after) | 21,139 MB | 4,986, 4,471 MB | 730, 3,016 MB | 19,924 |
+
+Peak working set 21.0, 22.2 and 23.6 GB before and 21.5, 21.8 and 21.6 GB after; peak private 20.9, 21.7 and 23.0 GB
+before and 20.9, 21.3 and 21.2 GB after; the PC is left with 0.03 to 0.27 GB free at the lowest in all six. With three
+runs each that says: no run as bad as the 23 GB ones, the best run as before, and the textures that waited for memory
+fewer (17.2 to 21.0 thousand against 24.7 to 28.5 thousand). The windows and host copies did not change (the changes did
+not touch them).
+**The biggest piece that is mostly unread is the windows of title memory** (a window is 4 MiB however little of it is
+read: 633 to 765 of them hold 2.6 to 3.2 GB, and an earlier count found about 1.9 GB of that lies below anything the
+title asks for). `VICTORY_WINDOW_KB=1024` (a finer grid for asks with a length) and `VICTORY_WINDOW_TAILS=1` (root views
+take only the tail of their cell) exist to cut them. The run with both (191918) faulted at 94 s (above), but the same
+kind of fault had happened without them. The run with the grid alone (`xess-kb1024` in the sweep, log 193606; 363 s,
+no failure line) at its last sample: 1,284 windows holding 1,786 MB (730 holding 3,016 MB in the final-defaults run),
+host copies of title memory 3,355 MB (4,471), private 19,923 MB (21,139), the PC 2,024 MB free (699). Over the whole
+world, though, the median private memory was 19.5 GB (19.3 to 19.4 GB in the other three runs after the memory commit),
+the median free RAM 1.4 GB (0.7, 0.9 and 1.6 GB) and the peak working set higher (23.1 GB against 21.5 to 21.8), the
+host's per-frame preparation the same (43 ms, copies 16 ms and 106 MB against 40 to 45 ms, 16 ms, 100 to 105 MB), the
+median frame 301 ms (215, 215 and 281 ms: this title's frame time moves that much between runs, so no cost is
+shown or ruled out) and fewer textures uploaded (2.2 GB against 3.1 to 3.5), which fits the fewer frames. One run:
+**the finer grid does cut the windows by about 1.2 GB at the end of a run, but the totals over the world do not show a
+clear gain, so 4 MiB stays the default**; `-More @{ VICTORY_WINDOW_KB = '1024' }` on the play command turns it on.
+
+### Saves
+
+`xgamesave.rs` already wrote each container as a new version folder (`v<N>.new`, renamed) with unchanged blobs
+hard-linked. Added: a `sums` file per version (size and CRC-32 of each blob), the last 3 versions kept
+(`VICTORY_SAVE_VERSIONS`, 1 to 20), reads that check the sums and fall back to the previous version when a blob is
+missing or does not match (a missing *name* is still "not found", it does not roll back), the folder flushed after the
+commit, and `scripts\saves.ps1` for copies outside the game's folder (the launcher takes one before and after each run;
+`-List`, `-Restore latest`; the replaced folders are moved aside). 17 unit tests pass, among them a child process killed at
+every step of a commit that leaves the old version or the new one, a flipped bit in the newest blob (the read gives the
+version before it), a version written before the sums existed (reads, and the next commit writes sums for its blobs too),
+and a test that copies this PC's real save folder (`Player` v19, `SettingsProfileSettings` v1, made by earlier runs, no
+sums) to a temporary one, reads both and commits an update on the copy (`REAL_SAVES=<folder> cargo test -p victory-hle
+--lib real_saves -- --ignored --nocapture`). **In a real run the title itself used it**: in 192739, 92 s in, the title
+wrote its `Player` container and the host committed it as `v20` beside `v19` (the folder holds both, as the keep-3 rule
+says) with a `sums` file whose two entries match an independent CRC-32 of the blob files (Python's `zlib.crc32`, not
+this code). The launcher's backups also ran in real runs (`scripts\saves.ps1 -List` shows two). **No gameplay save has
+been made by any run here**: the title was never past its front end and opening sequence, so how it uses these files
+in play is not tested.
+
+### The front end's account screen
+
+The title's front end waits on "ACCOUNT PICKER / PLAYER" for the A button; a run nobody pressed it in stayed there 12
+minutes (185029, "no world"). With `VICTORY_AUTO_ACCOUNT=1` (the launcher sets it) A is tapped for a tenth of a second every
+3 s from the 4th second until the world's first frame (a frame with 500 or more draws; at most 6 minutes in); it
+reaches the world about 40 s in.
+
+### Tests
+
+**Of 2026-11-28, on the working tree after the changes of that day (not committed):** `cargo clippy --workspace --all-targets
+[--all-features] --locked -- -D warnings` clean (it caught one `is_multiple_of` in the RT-trace gate, fixed); `cargo test
+--workspace --locked --no-fail-fast`: victory-gpu 418 passed, victory-hle 173, victory-shader 305, victory-loader 51,
+victory-pe 36, xtask 9, and the same three `warm::tests` failing for the same reason as below. New tests: frame-length
+bands, the 48-bit fault address, scatter by runs (it fails without the placeholder joining), a copy of consecutive pages
+through one view, repeated mappings left alone, and the RT-trace switch.
+
+Before that: `cargo clippy --workspace --all-targets [--all-features] --locked -- -D
+warnings` clean; `cargo test --workspace --locked --no-fail-fast` passes (victory-gpu 414, victory-hle 170, victory-shader
+305, victory-loader 51, victory-formats 41, victory-pe 36, victory-core 13, xtask 9, the rest smaller) except three
+`warm::tests` in the `victory` binary that start `cmd.exe`, which the sandbox this was written in does not have
+(`C:\Windows\System32\cmd.exe` is not there): they were not run to a verdict, and `warm.rs` is not touched by any of
+this. The ignored real-saves test ran separately (above).
+
+## The world frame, the freezes and the mapping calls (2026-11-28)
+
+The same PC and build family as above (driver 8724, XeSS and frame generation at their defaults, `-WorldSeconds 200`
+to 240); logs `victory-20261128-*.log`, the numbers read from them. Added to the build for this: a histogram of the
+world's frames by length (the log line "the world's frames by length since it began", every 30 s; `frame.rs`), the
+streaming log's mapping line gained the pages the GPU's mapping copies ask for and how many continue a run, and
+`scripts\profile-report.py` turns the sampling profile (`VICTORY_PROFILE`) into per-thread tables with names.
+
+### Where the world frame's time goes
+
+| Run (what it had) | World frames, seconds | Mean | Share of the time by frame length |
+|---|---|---|---|
+| 092830, the defaults with XeSS (`xess`) | 962 in 184 s | 191 ms (5.2 fps) | 54 % in frames of 150 to 250 ms; **19 % in frames over 400 ms** (11 of 400 to 700 ms, 9 of 700 to 1,200, 7 of over 1,200: 11 % of the time in those 7) |
+| 093520, `VICTORY_FILL_TITLE=2` | 827 in 185 s | 224 ms (4.5 fps) | 46 % in 150 to 250 ms; 25 % over 400 ms |
+
+- **The card is the larger part of every frame.** A timing run (`xess-gputiming`: each list waited for on its own, 293 s)
+  puts the title's lists at 143 to 155 ms of card time a frame (207 to 216 lists), the preludes that refresh the copies they read
+  at 13 to 15 ms, and the least any list took at 60 us (16 ms a frame for the lists' own cost). Frames of 120 to 190 ms are
+  therefore not far above what the card needs even with nothing waiting; the card was 57 to 75 % busy in the frame
+  statistics of the other runs. (The timing run does not note commands at device-removed data `light`, so it says nothing
+  about which pass costs most: `xess-gputiming-full` is the run for that.)
+- **Frames over a second are the title's thread not starting its frame**, not work in ours. The 5.58 s frame of 092830
+  (212 s in): preparing 50 ms, on the card 282 ms, copying back 46 ms, the card's clock "nothing of ours queued 5,416 ms
+  (about 3 % busy)", and the frame account "after a present 2,077 ms until the first list call" (twice in that window;
+  20 to 80 ms in the other frames). Something kept the title's CPU side for two seconds between a present and the next
+  frame's first list call.
+- **The mapping calls are slow in stretches, and the stretches line up with the long frames.** The streaming log's `M` lines
+  (`victory-hle` `xmem.rs`) count the system calls of the title's page mapping per second. In 092830's first half
+  (to 108 s) one unmapping of a 64 KiB view took 147 us and one mapping 29 us; in the second half 2,241 us and 1,673 us
+  (15 to 58 times), single seconds with 10 to 30 ms a call. The title's threads spent 4.7 s inside mapping calls in the first
+  half and 59.4 s in the second, of which 30.3 s waiting for the mapping lock. Per window of the frame meter, the frame's
+  length correlates with the title's time in mapping calls at +0.41, +0.43 and +0.48 in three runs (46, 37, 36 windows) and
+  with the system-call time at +0.46, +0.36, +0.62. That is a correlation, not a cause: a heavier scene streams more and
+  frames longer.
+- **It is not shown to be memory.** The world runs with 0.3 to 2.1 GB of available RAM and a "Memory Compression"
+  process of 0.7 to 1 GB, which looks like the cause. A counter log beside run 094616 (`typeperf`, 181 seconds joined
+  with the `M` lines; the log is `logs\perf-*.csv`) shows the per-call latency uncorrelated with available RAM (+0.08)
+  and pagefile use (+0.19); the slow seconds (2 ms a call and more, 114 of them) had *fewer* mapping operations a second
+  than the quick ones (1,245 against 4,589) and *less* paging (2,445 against 11,316 pages in a second). Whatever holds
+  the calls up, it is not the paging these counters see. What was not possible here: a kernel trace (no administrator
+  rights), which would name the lock's holder.
+- **The GPU's page-mapping copies are the largest single item.** They (`CopyPageMappingsBatchX`, done inside the title's
+  own call) took 93 s of call time, summed over the title's threads, in the 322 s of run 094617: 3,143 calls of 30 ms
+  each, 134 pages a call (about 0.2 ms a page). The title's own `XMemMapPhysicalPages` is counted in the same lines.
+
+### What the card spends the frame on
+
+A timing run with a text and a timestamp for every command (`xess-gputiming-full`: `VICTORY_GPU_TIMING=1` with device-removed
+data `full`, 297 s, 1,630 frames; each list is sent and waited for on its own, so the times are what each command takes
+alone, not what overlaps) gives per frame: the title's lists 217 ms in 187 lists, of that 160 ms in their noted commands and 57
+ms in what is between them (barriers, sending), plus 12 ms of preludes. By kind of command (mean of 50 blocks of 5 s):
+
+| Kind | ms a frame | Share of the noted commands | Commands a frame |
+|---|---|---|---|
+| `indirect` (an `ExecuteIndirect`, with our clamp) | 83.5 | 53 % | 1,025 |
+| `dispatch` | 34.4 | 22 % | 1,120 |
+| `mesh` (the compute twins' draws) | 31.1 | 20 % | 1,806 |
+| page-mapping copies (`alias copy`) | 5.3 | 3 % | 65 |
+| `draw`, `indexed`, `twin`, `copy` | 4.3 | 3 % | 192 |
+
+**A few single commands are the largest part**, each run less than once a frame with spikes of hundreds of ms
+(per frame over the 50 blocks; the names are those the title's shader archive gives the hashes, found with
+`victory.exe translate --list ...\shaders.rpf`):
+
+| ms a frame | Longest | Shader |
+|---|---|---|
+| 19.0 | 705 ms | `3592426e3e9142d8` `indirect_light_probes:CS_Primary_GatherVBuffer_WithFar` |
+| 15.8 | 489 ms | `f22a76fcb967ee59` `indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar` |
+| 15.3 | 386 ms | `b58eb3ca6ee46427` `indirect_light_probes:CS_IrradianceCache_GatherVBuffer_WithFar` |
+| 9.1 | 135 ms | `b0fc38d36f25b863`, a 512-group dispatch, **not in the archive** (the loader builds its FidelityFX passes at run time) |
+| 8.4 | 179 ms | `6d7fe7745ab9c6d8` `sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar` |
+| 4.1 | 46 ms | `f607780aa8e502d0` `indirect_light_probes:CS_IrradianceCache_ShadowTrace_WithFar` |
+| 3.8 | 144 ms | `36f04a4ed0ad1d9b` `indirect_light_probes:CS_GatherAlphaVBuffer_WithFar` |
+
+The six ray-tracing and light-probe passes are **66 of the 158 ms of noted card time a frame (42 %)**. They trace rays
+through the structures the console's builder makes (`xboxbvhbuilder.dll`; on here at `VICTORY_RT_LEVEL=low`: one frame in
+four, and resting while the PC has under 512 MB free, which in the world is most of the time), so on most frames they
+walk structures that are missing or old. The title has 77 `indirect_diffuse_lighting`, 76 `indirect_light_probes`, 40
+`sr_tracing`, 27 `sr_denoising` and 40 `rtdirectionalshadows` compute programs in its archive.
+
+**Dropping them** (`xess-maprun-skiprt`: those six hashes through `VICTORY_SKIP_PIPELINES`, on top of one mapping thread and
+runs of pages; the same run without it, `xess-maprun`, is the reference; frames captured in all three):
+
+| Run | World frames, seconds | Mean | Over 400 ms | Card "busy" in the last statistics |
+|---|---|---|---|---|
+| 103952 `xess-maprun` (reference) | 1,449 in 244 s | 168.3 ms (5.94 fps) | 11 % | |
+| 104505 `xess-maprun-skiprt` | 1,692 in 244 s | 144.2 ms (**6.94 fps**, +17 %) | 10 % | 79 to 82 % |
+| 105017 `xess-maprun-skiprt-ambient` (and the ambient stand-in, `VICTORY_AMBIENT=1`) | 1,729 in 244 s | 141.1 ms (**7.09 fps**, +19 %) | 7 % | |
+| 105617 `xess-maprun-rt4` (`VICTORY_RT_TRACE=4`: the passes on every 4th frame) | 1,632 in 244 s | 149.6 ms (**6.69 fps**, +13 %) | 7 % | 82 % |
+| 110131 `xess-maprun-rt0` (`VICTORY_RT_TRACE=0`: never; the control for the switch) | 1,630 in 245 s | 150.2 ms (**6.66 fps**, +12 %) | 10 % | |
+
+All five survived their windows. The switch does what the list of hashes did (6.66 against 6.94 fps: the spread between
+runs), and **running the passes on every 4th frame costs nothing that shows against never running them** (6.69 against
+6.66), so the quarter-rate setting keeps the tracing at a lower update rate for the same gain. The gain is smaller than the 42 %
+the timing run suggests: its times are of lists run alone
+(and with a marker and timestamp in front of every command), and the card is still about 80 % busy by our count with the
+passes gone. **What the picture loses is not known.** The contact sheets of the captured frames (24 of the 196 to 225 world
+frames captured in each run) show the title's opening sequence, mostly night streets and interiors, the same in both: no
+difference to be seen at that size, but a sequence of dark cinematic shots is a poor test of indirect light, and none of these
+runs got past it. So the passes are dropped only when asked for, with `VICTORY_RT_TRACE` (any build): `0` or `off` never, `4`
+every 4th frame (the frames between show what the last one made), unset or `1` every frame as the title asks (the default).
+`xess-maprun-rt4` and `xess-maprun-rt0` run it.
+
+### What was tried, and what it showed
+
+| Setting | Result |
+|---|---|
+| `VICTORY_FILL_TITLE=2` (`xess-fill2`: small fills into upload memory no longer wait when no shader write landed on their page in 600 frames) | the settles a frame fell from 10 to 3, but the three left waited 47 to 85 ms a frame (a shader did write those pages), and the run was slower (above). Not adopted. |
+| `VICTORY_MAP_THREADS=1` (`xess-map1`) | the mapping system calls took 8.5 times less time in total earlier (nv-noawake), no frame was faster, and this run ended 117 s in on a GPU page fault (below). Not adopted. |
+| `VICTORY_MAP_SKIP_SAME` (ported from Vaximous/VIctory 316b101: pages the GPU's copies ask to show what they already show are left alone) | **73 of 274,184 pages (0.03 %)** here, so the scan costs more than it saves: off by default (`=1` turns it on). |
+| `VICTORY_PORT_GUARD`, toggled every 25 s in one run (`xess-ab-guard`, `VICTORY_AB`) | no effect can be read: the world's scene changes more between phases than the switch does (the world phases' means run from 153 to 484 ms with 1,200 to 4,215 draws a frame; adjacent on-minus-off pairs: +47, -12, -18, +6 ms). The mapping calls were in their slow stretch from 33 s on in that run, right after the first toggle, so toggling a guard port while the title runs is not shown to be harmless. |
+
+Then the same without `VICTORY_MAP_THREADS=1` alone but with it **and** `VICTORY_MAP_RUNS=1` (a run of consecutive pages
+of a section is shown through one view; `xess-maprun`), twice:
+
+| Run | World frames, seconds | Mean | Over 400 ms | Over 1,200 ms | Mapping system calls | Page-mapping copies |
+|---|---|---|---|---|---|---|
+| 092830 `xess` (8 threads) | 962 in 184 s | 191 ms (5.23 fps) | 19 % of the time (27 frames) | 11 % (7 frames) | not kept | |
+| 093520 `xess-fill2` (8 threads) | 827 in 185 s | 224 ms (4.47 fps) | 25 % (57) | 10 % (9) | 353 + 230 s of thread time | 47 s |
+| 094617 `xess-ab-guard` (8 threads) | 984 in 246 s | 250 ms (4.01 fps) | 37 % (118) | 8 % (10) | 720 + 603 s | 93 s |
+| 095717 `xess-maprun` | 1,340 in 244 s | 182 ms (5.49 fps) | 10 % (37) | 2 % (1) | 31 + 28 s | 27.5 s |
+| 100831 `xess-maprun` (second) | 1,400 in 245 s | 175 ms (5.72 fps) | 11 % (45) | 2 % (2) | 57 + 46 s | 54 s |
+
+(The mapping columns are unmap + map system calls, thread time summed over the threads that make them.) **One mapping
+thread against eight: 59 and 103 s of system-call time in the two runs of 260 s, against 583 and 1,323 s in the two
+8-thread runs whose numbers were kept (of 216 and 292 s)**; one unmapping took 120 to 170 us against 1.2 to 2.4 ms. Eight
+threads that all want the process's address-space lock queue for it in the kernel, and what the title waits for is the
+longest of the queue. The two `maprun` runs are the best two of the five in the table, and both survived their windows;
+two runs are not many, and the plain baseline of the next batch (102421) stopped 93 s in on a fault. How many of the GPU
+copies' pages continue a run of consecutive pages of a section was 56 % in the first run and **0 % in the second**, so
+what helps is the single thread, not the runs; `VICTORY_MAP_RUNS=1` only matters where the title's pages are allocated
+in order, which it did not do in every run.
+
+**What the title's own mapping calls are** (new counters in the streaming log, `the title's ... mappings` lines, at the
+256th, 512th, ... call): 262,144 `XMemMapPhysicalPages` calls in a run, 222,487 pages asked to show a page, **none of them
+showing that page there already**, and 106,243 pages asked to be unmapped, none with nothing there (so there is nothing to
+skip: `VICTORY_MAP_SKIP_SAME`'s 0.03 % on the GPU copies' side is the same). Most of those calls are one page: they are
+the title's `XMemMapPhysicalPagesScatter` calls, made one entry at a time by the single mapping thread. **In the scatter
+calls, 175,406 of 201,207 addresses (87 %) are the page after the one before.** A call for each such run is now made
+(`VICTORY_MAP_SCATTER_RUNS=0` for a page a call); the first version of that **broke the title at startup**: a view over
+three addresses that single-page views had just left as three placeholders is refused ("not a placeholder", error 487), the title
+stops on the assertion that follows (exception 0x80000003, 5 to 6 s into the run: all three runs of that batch), because it
+had no fallback and did not join the placeholders. It now joins them first (`MEM_COALESCE_PLACEHOLDERS`, in `map_as`
+for every run, the title's own multi-page calls too) and goes a page at a time if a call for a run still fails; a unit test
+(`a_scatter_by_runs_of_addresses_is_what_one_call_an_entry_is`) maps single pages, then the run over them, and fails without
+the joining.
+
+### Six stops on a GPU page fault, and why the report could not say more
+
+Runs 180750 (244 s), 191918 (94 s), 093300 (`xess-map1`, 104 s), 100232 (`xess-nosweep`, 130 s; with
+`VICTORY_SWEEP=0`, so the once-a-second sweep of host copies is **not** what frees what the card then reads), 102421 (`xess`,
+the plain defaults, 85 s) and 102618 (`xess-reserve5g`, about 245 s: free RAM kept at 5 GB did not prevent it) ended with
+`DXGI_ERROR_DEVICE_REMOVED` and a page fault inside memory that had been freed ("list scratch", "indirect batches", "list
+upload", "title view" and "title buffer" buffers, and a 1 or 4 MiB window of title memory in the first two). The one thing
+they have in common that the earlier notes did not say: **in all six the first command that did not finish is an
+`ExecuteIndirect` (op 5) of a mesh draw (indirect kind 10, a `[mesh ..., pixel ...]` pair), right after a resource barrier
+(op 15)**, 424 to 1,252 commands into a list of 827 to 3,245. In four of them the draw's user data holds the same
+shape of values (`a00000`, two title addresses a little apart, `0`, `0`, `0`, a larger one). The reports named nothing
+that was freed there ("gone there, newest first:" was empty in the first three) because of a bug in the report, not
+because nothing was in the book: the card tells the fault address in 48 bits (`0xb8052da85000`) and on the Arc every
+buffer's address is sign-extended (`0xffffb802...`), so every look-up of the address, in the book, in the title memory
+copies ("no title memory copy below it" was always printed) and in the commands' source ranges, found nothing.
+`shadow::as_ours` now extends the address the way the buffers' are written (where none of ours is, as on AMD, it stays as
+told), and the stops since say what it could not before. The fourth (100232):
+
+- Nothing alive holds the address (the nearest live buffers are a 256-byte shared buffer 0x31000 below and a 64 KiB title
+  buffer 0x1f000 above), so it is a read of memory that is gone or was never there.
+- What had held it, newest first: a 80 KiB "list upload" made at 123.329 s and gone at 123.553 s, another of the same size
+  made at 122.982 s, a 32 KiB one, two tiny "title buffer" copies (164 and 72 bytes: each a 64 KiB placement in the card's
+  address space), and "indirect batches" of 256 KiB; the fault came at 130.316 s. **The newest of them went 6.8 s, about
+  1,700 submissions, before the fault** (the book now notes the submissions begun and finished when each went: 24,783 and
+  24,782 then, 26,480 and 26,457 at the stop). So the stopped list was not still using something freed under it, which
+  the 16 submissions of `VICTORY_BURY_LAG` would cover; something that lives longer than a list still names the address.
+- None of the six slots of the stopped draw's own descriptor table (their host copies lie at `0xffffb802...` to
+  `0xffffb804...`; the fault is at `0xffffb8054f291000`) reaches it.
+
+The fifth (102421, 85 s) and sixth (102618) say the same: a fault at an address inside a freed 256 KiB buffer, "indirect
+batches" in the fifth (made at 81.196 s, gone at 81.516 s, 866 submissions before the fault), "list scratch" in the sixth
+(gone at 235.3 s, the fault about 9 s later) after a dozen other 256 KiB and 4 MiB buffers had lived at the same address; in the
+fifth **no descriptor slot has a word inside what is gone there** (the report scans the view heap for that now: the slot
+decoder reads AMD's descriptors, so "0 slots reach it" says nothing on this card). So it is not a view the title's heap still
+names, and not something the stopped list's own table names; what still holds an address of ours for seconds is not
+found. The faulting address lies 0x29000 and 0x3a000 bytes into a 256 KiB buffer in the two cases that can be placed.
+
+`VICTORY_GRAVEYARD=<seconds>` (diagnostics) keeps every buffer of ours alive that long after it was made. A stop with it on
+names the buffer among the ones alive at the address if it was not freed (evicted, not resident, or read past its end),
+and a run that no longer stops says it was a stale address into freed memory (`xess-graveyard` runs 20 s). Four of the
+12 runs of 2026-11-28 up to 10:30 stopped this way (`xess-map1`, `xess-nosweep`, the plain `xess` and `xess-reserve5g`: eight
+mapping threads in three of them, one in the other), so about one in three on this build; the two `xess-maprun` runs
+survived, which two runs do not make a cure.
+
+**The graveyard has not given its answer yet**: both runs with it were ended by the game window being closed (after 23 s, and
+at 131 s with 64 s of world and no fault), and the stops came 85 to 245 s in, so they say nothing. What they do show is the
+cost: 20 s of kept buffers took the peak working set to 21.6 GB, the same as the runs without it (21 to 22.6 GB). It
+needs a run left alone for 5 minutes, a few times over.
+
+### Settings for this PC, and the NVIDIA package's `victory.toml` (2026-11-28)
+
+A `victory.toml` from the "VIctory for NVIDIA" package (build of 2026-11-28) was handed over to be set up for this PC. This
+fork reads only a `[paths]` table from `victory.toml` (`crates/victory-core/src/config.rs`, `deny_unknown_fields`), so that
+file's 100-odd `[settings]` lines cannot be put in it: it would not load. What was done instead:
+
+- `victory.toml` (git-ignored) holds `game_dir` and `xess_dir` of this PC; `victory.exe config` reads it. A run through the
+  launcher's new defaults without `XESS_DIR` set (111753, the final build) took XeSS from it ("upscaler Intel XeSS
+  (the XeSS SDK's bin folder)"), had `VICTORY_MAP_THREADS=1` and `VICTORY_MAP_RUNS=1` in its environment, and ran 214.6 s
+  of world at 6.31 fps (1,354 frames, mean 158.5 ms, 7 % of the time over 400 ms) with no fault until the game window was
+  closed at 268 s: ended by the user, not by a crash.
+- The tuning is the launcher's (`scripts\play-intel-lowmem.ps1`), which now also sets `VICTORY_MAP_THREADS=1` and
+  `VICTORY_MAP_RUNS=1` (measured above; the NVIDIA file sets `VICTORY_MAP_THREADS=1` too) and takes `-RtTrace <n>`.
+- Of the 100 `VICTORY_*` names in that file, **52 are switches of this fork and 48 are not** (`VICTORY_CARD_OWNED`,
+  `VICTORY_VIEW_MAP`, `VICTORY_LEAVE_OUT`, `VICTORY_WC_NO_BACK`, `VICTORY_GUARD_RUN`, `VICTORY_PRELOAD`, ...: they come from
+  other forks, and setting them here does nothing). Those that are ours were tuned there for an RTX 5060 (Ti) and a Ryzen,
+  and were not taken over: the NVIDIA launcher's set was run on this PC as `xess-nv` and `xess-nv-noawake` and gave no
+  frame-time gain (median 266 ms, 90 % at 650 ms in the second). The ones measured here are in the tables above.
+  `VICTORY_LEAVE_OUT=02384a60...` (the decal heap's defragmentation, 11.85 ms of the card a frame on that card) is not
+  among the commands that cost most in this PC's per-command timing run.
 
 ## Not known yet
 

@@ -13,22 +13,36 @@ game's developer or publisher.
 .\scripts\accelatron-setup.ps1 -Exe 'C:\path\to\game_scarlett_master.exe'
 
 # add -XessDir 'C:\path\to\XeSS_SDK\bin' (Intel's SDK, your own download) for XeSS super resolution and frame generation
-# every time: starts the game
+# every time: preloads what is stale, backs up the saves, starts the game
 .\scripts\accelatron-play.ps1
+#   -RayTracing low|medium|high|off   the console's ray-tracing structure builder (default low: one frame in 4)
+#   -FrameGen   3x|4x|2x|off          XeSS frame generation (default 3x: two interpolated frames; 4x is the most)
+#   -Profile    Lean|Balanced|Fast    how much of the PC's RAM the card may take (default Balanced)
 ```
 
 You need Windows 11, [Rust](https://rustup.rs) with the MSVC Build Tools ("Desktop development with C++"),
 and about 5 GB of disk. Close big programs (browsers) before playing: on this kind of GPU the card's memory is
-the PC's free RAM. If the title waits on "ACCOUNT PICKER / PLAYER", press Enter (the keyboard is the pad:
-Enter = A, Esc = Menu, arrows, WASD and IJKL for the sticks). Reaching the world takes 1 to 4 minutes. Do not
+the PC's free RAM (the title and the host take about 21 GB of a 31 GB PC in the world, and a browser's 3 to 4 GB
+is what the textures would have had). The title's front end waits on "ACCOUNT PICKER / PLAYER" for the A button:
+the launcher taps it for you until the world starts (`VICTORY_AUTO_ACCOUNT=1`); by hand the keyboard is the pad
+(Enter = A, Esc = Menu, arrows, WASD and IJKL for the sticks). Reaching the world takes 1 to 4 minutes. Do not
 close the game window: closing it ends the run.
 
 What the setup does: `cargo build` (the `diag` profile, the one every measurement here was made with), then
 `scripts\preload-intel.ps1`: every shader of the game translated into the host's cache (about 2 minutes), the
 host pipelines of what earlier runs drew with compiled by the driver (about 1 minute for 2,500, including the
-compute twins of the mesh programs and the lighting passes), and the game's small archives read into the file
-cache. It skips what is up to date. It cannot preload textures: they are made on the card from the game's own
-memory while it runs; what helps them is free RAM and no draw waiting for a compile.
+compute twins of the mesh programs and the lighting passes), the ranges of the game's files that the last run read
+(textures, models, world data: up to 4 GB, 3.3 GB in 18 s here) read ahead into the PC's file cache, and the
+game's small archives. The shader and pipeline steps skip what is up to date; the read-ahead is repeated, as the
+PC's file cache forgets (about 20 s). `accelatron-play.ps1` runs the preload before each start. The textures
+themselves are made on the card from the game's own memory while it runs: the preload warms their source data,
+not the card, so what decides how many are sharp is free RAM.
+
+Saves and settings (`%LOCALAPPDATA%\victory\data\<title>\saves`): each is written all or nothing (a new version
+folder, renamed into place), the last 3 versions of each are kept with sizes and CRC-32s, and a read that finds
+a damaged or missing file gives the version before it (`VICTORY_SAVE_VERSIONS`, 1 to 20). The launcher also copies
+saves and settings to `%LOCALAPPDATA%\victory\backups\` before and after each run; `scripts\saves.ps1 -List` shows
+them and `scripts\saves.ps1 -Restore latest` puts the newest back (the ones it replaces are moved aside).
 
 ## Where it stands (2026-11-27, one machine)
 
@@ -39,26 +53,36 @@ on any other part.
 |---|---|
 | **The world's meshes** | **On screen.** The driver's mesh pipeline stops this GPU (26 of 27 runs that issued mesh draws hung it within 56 to 147 s of the world). The title's mesh programs now run as **compute twins** drawn by a vertex shader (`VICTORY_MESH_TWIN`, the default on Intel; `=0` turns it off): 4 of 4 runs lived their whole 140 to 300 s of world with no device removal. Captured frames show streets, interiors, beaches, characters, cars |
 | Speed | 3 to 5 fps in the world (median 200 to 330 ms a frame). The frame is CPU-bound: the card is about a quarter busy. This is the main thing still to fix |
-| Textures | sharp where drawn. They wait for RAM: free RAM falls to 0.3 to 1.5 GB in the world and thousands of slots wait for room (shown 27 to 57 s late on average) |
-| Lighting | no ray tracing yet. The title's screen-probe light shows stale blocks and dark stipple on some surfaces. `VICTORY_AMBIENT=1` (a stand-in estimated from the frame) is opt-in: no clear gain in the shots compared |
+| Textures | Sharp where drawn. They wait for RAM: free RAM falls to 0.1 to 0.3 GB in the world and thousands of slots wait for room (shown 27 to 57 s late on average). On shared memory the texture size floor is 512 px and the pool takes blocks of 32 MiB. |
+| Memory | The process holds 20 to 21 GB in the world: the title's own 7.7 GB and the host's side, which is the larger part (copies of title memory 4.0 to 5.5 GB, of which 2.6 to 3.2 GB are windows of memory outside buffers; 2.7 GB of textures; buffers; the driver's). Last samples of the 300 s runs: 23.0, 21.4 and 20.8 GB private before the memory changes, 20.3, 21.0 and 21.1 GB after; peak working set 21.0 to 23.6 GB before, 21.5 to 21.8 GB after; the textures that waited for memory fell from 24.7 to 28.5 thousand to 17.2 to 21.0 thousand. The PC is still left with 0.03 to 0.3 GB free at the lowest. The card's budget on this kind of GPU is what the PC has free, so more textures need a smaller process or closed programs. Smaller windows of title memory (`-More @{ VICTORY_WINDOW_KB = '1024' }`) hold about 1.2 GB less at the end of a run, but in the one run made the totals over the world showed no clear gain, so 4 MiB stays the default; with `VICTORY_WINDOW_TAILS=1` as well one run stopped on a GPU page fault in freed host memory (a kind of stop that also happened once without it, see the runs table in `docs/intel-arc.md`) |
+| Saves | Atomic versions, the last 3 kept with CRC-32s, rollback on a damaged read, backups outside the game's folder (`scripts\saves.ps1`). 17 tests, one of them kills the process at every step of a commit; the saves this PC's earlier runs left (`Player`, `SettingsProfileSettings`) read back and take an update; and in a real run the title wrote its `Player` save through it (`v20` beside `v19`, checksums matching an independent CRC-32). The title has not reached a gameplay save in any run here (the front end and the opening sequence only), so no save made by playing has been through it |
+| Lighting | Not yet like the title's console shots. The ray-tracing builder removes the speckle on dark ground, but the title's screen-probe light still shows stale blocks and dark stipple on some surfaces, and the pool scene had grey-purple untextured figures and a smeared green patch in one run. `VICTORY_AMBIENT=1` (a stand-in estimated from the frame; switched off whenever the builder runs) is opt-in: no clear gain in the shots compared |
 | Shaders | all 26,084 programs translate; 28 compute programs that need waves of 64 are refused by this GPU (about 2 dispatches a frame: some particles, decal trails, volumetric water, hair shadows) |
 | Preload | `scripts\preload-intel.ps1`: 134 s for the shaders and 47 s for 2,526 pipelines the first time, about 5 s after |
 | Intel XeSS super resolution | **Works in the game** (`VICTORY_XESS_DIR`, or `-XessDir` in the setup): the host answers the title's FidelityFX calls with XeSS 2.0.2 on the Arc B390 (1280x720 to 1920x1080, quality mode); frames show clean ground, legible signs, proper lens flares. Intel's SDK is its own download (not in this repository) |
-| Intel XeSS frame generation | **Built, not yet interpolating.** The XeSS-FG proxy swap chain is made and presents (`VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_FRAMES`), fed the title's depth, motion vectors and camera from the upscaler call; the first run showed it refused to enable (result -15: XeLL low-latency mode was off). That is fixed in the next build and not yet tested in the game. At 3 to 5 computed frames a second it shows more frames, with the delay of the computed rate |
-| Ray tracing | **On by default on Intel** (`VICTORY_BVH_BUILDER=0` or `-NoRayTracing` turn it off): the console's structure builder runs on this GPU (all 53 of its programs have host pipelines) and the speckle noise the missing rays leave on dark ground is gone in the matching shots. It rests while free RAM is under 1 GB (`VICTORY_BVH_MIN_FREE_MB`): of two 300 s runs one ran the PC out of memory 296 s in, which is why. Memory is the limit |
+| Intel XeSS frame generation | **Works in the game, 3x by default** (`-FrameGen 4x` for the most this GPU supports, `2x`, `off`; `VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_FRAMES`). The XeSS-FG proxy swap chain is fed the title's depth, motion vectors and camera from the upscaler call, with XeLL in low-latency mode (without it XeSS-FG refuses to enable, result -15, and the card faulted). The host counts every present's status and logs it every 30 s: in the last run **96 % of the presents after the world began (1,086 of 1,134) were shown with interpolated frames**, 4 % got a XeSS-FG `too few frames` warning, 1 had no inputs (an earlier build, whose tags landed on the wrong present, did 72 %: the fix numbers tags and presents by the title's own `Present` count). Eight of the ten runs with it ended by the sweep's timer; two stopped on a GPU page fault (see Where things go next). It shows more frames of the same 3 to 5 computed a second, with the delay of the computed rate. The title's call carries no view matrix, so the camera's is the identity: the interpolation rests on depth and motion vectors, and how it looks in fast motion has not been judged |
+| Ray tracing | **On by default on Intel, level low** (`-RayTracing medium` runs the console's structure builder every 2nd frame, `high` every frame, `off` or `VICTORY_BVH_BUILDER=0` never): the builder runs on this GPU (all 53 of its programs have host pipelines) and the speckle noise the missing rays leave on dark ground is gone in the matching shots. It rests while the PC has less than 512 MB of free RAM (`VICTORY_BVH_MIN_FREE_MB`): a run with no floor ran the PC out of memory 296 s in, and a floor of 1 to 1.5 GB made it rest nearly always. The log counts what it did every 30 s (`calls that ran, rested ..., skipped by the level`). Memory is the limit |
 
 ### Where things go next
 
-1. **Speed first.** Frame generation multiplies the frames shown, not the frames computed: from 4 fps it would give
-   about 16 fps with the input delay of 4. The CPU cost of a frame (the title's own work, the host's copies and
-   waits) has to come down before frame generation makes the game playable.
-2. **XeSS super resolution** in place of the title's FSR: the host already answers the title's FidelityFX calls
-   (`crates/victory-hle/src/modules/fidelityfx.rs`, which sees colour, depth, motion vectors and jitter), so XeSS
-   plugs in there (a setting would name the SDK's folder: the SDK is Intel's download and is not in this repository).
-3. **XeSS frame generation** through its proxy swap chain, fed by the same inputs (it also needs view and
-   projection matrices, which the title's upscaler call does not carry: the projection can be rebuilt from its
-   field of view, the view matrix is the open question), with XeLL for latency.
-4. **Ray tracing** through the structure builder, then the stand-in goes away.
+XeSS super resolution, XeSS frame generation and the ray-tracing builder are in and on by default. What is left,
+in the order it matters:
+
+1. **Speed.** Frame generation multiplies the frames shown, not the frames computed: from 4 computed fps it shows
+   about 12 with the input delay of 4. The CPU cost of a frame (the title's own work, the host's copies and waits)
+   has to come down before the game is playable; `scripts\intel-sweep.ps1 -Only profile` samples where the
+   process's time goes (not run yet).
+2. **RAM.** The process is 20 to 21 GB and the card's budget is what is left free. The biggest known piece that is
+   mostly unread is the host's windows of title memory (633 to 765 of them hold 2.6 to 3.2 GB; an earlier count
+   found about 1.9 GB of that below anything the title reads). 1 MiB windows cut them by 1.2 GB without a clear gain
+   over the world in one run; the tails variant faulted once. Cutting the 2.7 GB of textures or the 4 to 5 GB of host
+   copies for real (not just the windows) is not started.
+3. **Stability.** Two of ten runs with frame generation in use stopped on a GPU page fault inside host memory that had
+   been freed (the faulting list held only compute programs, 15 of them the same in both). The cause is not known;
+   it is the first thing to chase after speed.
+4. **Lighting** that looks like the title's console shots: the stale probe blocks and dark stipple are not understood.
+5. **Frame generation's camera**: the view matrix is the identity because the title's upscaler call does not carry
+   one; rebuilding it from the title's own constants would make the interpolation follow camera moves.
 
 `docs/intel-arc.md` has the experiments behind every line above, including what was ruled out.
 
@@ -67,9 +91,10 @@ on any other part.
 | Script | What |
 |---|---|
 | `scripts\accelatron-setup.ps1` | build + preload, once |
-| `scripts\accelatron-play.ps1` | start the game (profiles `-Profile Lean/Balanced/Fast`, `-Ambient`, `-NoTwin`, `-Capture`) |
-| `scripts\preload-intel.ps1` | the preload by itself |
-| `scripts\play-intel-lowmem.ps1` | the Intel launcher the above call (log and memory timeline to `logs\`) |
+| `scripts\accelatron-play.ps1` | preload, then start the game (`-RayTracing low/medium/high/off`, `-FrameGen 3x/4x/2x/off`, `-Profile Lean/Balanced/Fast`, `-Ambient`, `-NoTwin`, `-NoXess`, `-Capture`) |
+| `scripts\preload-intel.ps1` | the preload by itself (`-SkipTextures`, `-TextureGB`) |
+| `scripts\saves.ps1` | back up, `-List` or `-Restore latest` the game's saves and settings |
+| `scripts\play-intel-lowmem.ps1` | the Intel launcher the above call (log, memory timeline and the files read to `logs\`) |
 | `scripts\intel-sweep.ps1` | unattended experiments with a table of what survived, textures waiting, free RAM, with `-WorldSeconds` and `-Capture` |
 | `scripts\intel-mesh-bisect.ps1`, `intel-fuzz.ps1`, `mesh-census.py` | the tools of the mesh-hang investigation |
 

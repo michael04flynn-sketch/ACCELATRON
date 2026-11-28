@@ -906,6 +906,13 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// The title's `Present` calls so far: counted on the title's own thread when it calls, before the host's presenter
+/// (which runs behind it) has shown any of them. The frame being recorded ends with call number `frames_called() + 1`;
+/// frame generation numbers its tags and its presents by it (`fg.rs`).
+pub fn frames_called() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 /// Shows the first plane's first resource in our window.
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
@@ -982,6 +989,8 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     crate::frame::note_draws(crate::draw::drawn());
+    #[cfg(windows)]
+    crate::frame::note_present();
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;

@@ -44,6 +44,10 @@ struct Entry {
     made: u64,
     /// What was told of it since ([`note`]).
     notes: String,
+    /// The submissions begun, and finished before it, when it went: a
+    /// list of the ones in flight then may still have named it
+    /// (`crate::host::submissions`; 0, 0 while it lives).
+    freed: (u64, u64),
 }
 
 #[derive(Default)]
@@ -98,7 +102,7 @@ impl Book {
         if size > LONG {
             self.long.push(id);
         }
-        self.live.insert(id, Entry { start, size, what, made: now, notes: String::new() });
+        self.live.insert(id, Entry { start, size, what, made: now, notes: String::new(), freed: (0, 0) });
         if object != 0 {
             self.by_object.insert(object, id);
         }
@@ -106,7 +110,8 @@ impl Book {
     }
 
     fn remove(&mut self, id: u64, object: usize, now: u64) {
-        if let Some(entry) = self.live.remove(&id) {
+        if let Some(mut entry) = self.live.remove(&id) {
+            entry.freed = crate::host::submissions();
             self.by_start.remove(&(entry.start, id));
             if entry.size > LONG {
                 self.long.retain(|&l| l != id);
@@ -314,8 +319,52 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
     }
 }
 
+/// A buffer kept alive by `VICTORY_GRAVEYARD`, with when it was made (ms).
+/// (The buffer is held, never read.)
+struct Grave(u64, #[allow(dead_code)] ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; this one is only held and let go.
+unsafe impl Send for Grave {}
+
+/// Buffers kept alive by `VICTORY_GRAVEYARD`, oldest first.
+static GRAVEYARD: Mutex<VecDeque<Grave>> = Mutex::new(VecDeque::new());
+
+/// `VICTORY_GRAVEYARD=<seconds>` (diagnostics, off by default): every buffer
+/// of ours is kept alive that long after it was made, whatever lets go of it.
+/// A page fault in memory that was freed means something named that memory
+/// after it went (the stops of 2026-11-28 came 3.5 to 9 s after the last
+/// buffer at the address went, far past the 16 submissions of
+/// `VICTORY_BURY_LAG`); with the buffers kept the same kind of run says
+/// whether it faults all the same, and then the report names the buffer
+/// among those that are alive there (so it was not freed: evicted, not
+/// resident, or read past its end), or whether it no longer does (so it was
+/// a stale address into freed memory). It holds the memory of every buffer
+/// for those seconds.
+fn graveyard(resource: &ID3D12Resource) {
+    static SECONDS: OnceLock<u64> = OnceLock::new();
+    let seconds = *SECONDS.get_or_init(|| std::env::var("VICTORY_GRAVEYARD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if seconds == 0 {
+        return;
+    }
+    // SAFETY: a live resource.
+    if unsafe { resource.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut dead = Vec::new();
+    {
+        let mut kept = GRAVEYARD.lock().unwrap_or_else(|e| e.into_inner());
+        kept.push_back(Grave(now, resource.clone()));
+        while kept.front().is_some_and(|g| now > g.0 + seconds * 1000) {
+            dead.extend(kept.pop_front());
+        }
+    }
+    // Let go outside the lock.
+    drop(dead);
+}
+
 /// `resource` was made; `what` it is (a name given later replaces it).
 pub(crate) fn made(resource: &ID3D12Resource, what: impl FnOnce() -> String) {
+    graveyard(resource);
     if !on() {
         return;
     }
@@ -600,7 +649,12 @@ pub(crate) fn at_loss(va: u64) -> String {
         }
         text.push_str("; gone there, newest first:");
         for (e, gone) in b.gone_at(va, 12) {
-            text.push_str(&format!(" [{} gone at {:.3} s]", one(e), *gone as f64 / 1e3));
+            text.push_str(&format!(
+                " [{} gone at {:.3} s, with submissions (begun, finished) {:?}]",
+                one(e),
+                *gone as f64 / 1e3,
+                e.freed
+            ));
         }
         text.push_str(&format!("; now {:.3} s, submissions (begun, finished) {:?}, {} alive, {} gone", crate::host::now_ms() as f64 / 1e3, crate::host::submissions(), b.live.len(), b.gone.len()));
         text
@@ -617,11 +671,31 @@ pub(crate) fn at_loss(va: u64) -> String {
     // Every slot that reaches the address, and the nearest below it.
     let mut reach: Vec<(u32, Names)> = Vec::new();
     let mut near: Vec<(u64, u32, Names)> = Vec::new();
+    // What is gone where the card stopped (address of 48 bits, bytes, and what it was): whichever card's
+    // descriptors these are, a view of a buffer has the buffer's address in it somewhere, so the slots
+    // with a word inside such a range are the ones that still name it. (The decoder below is AMD's.)
+    const ADDRESS: u64 = (1 << 48) - 1;
+    let gone: Vec<(u64, u64, String)> = with(|b| {
+        b.gone_at(va, 12)
+            .into_iter()
+            .map(|(e, at)| (e.start & ADDRESS, e.size, format!("{} gone at {:.3} s", e.what, *at as f64 / 1e3)))
+            .collect()
+    });
+    let mut stale: Vec<(u32, usize, usize)> = Vec::new();
     let mut at = 0;
     let began = std::time::Instant::now();
     while let Some((first, bytes, end)) = crate::descriptor::host::shown_bytes(at, 16_384) {
         for (i, d) in bytes.chunks_exact(32).enumerate() {
             let slot = first + i as u32;
+            if !gone.is_empty() && stale.len() < 64 {
+                for offset in (0..=24).step_by(4) {
+                    let word = u64::from_le_bytes(d[offset..offset + 8].try_into().unwrap_or([0; 8])) & ADDRESS;
+                    if let Some(k) = gone.iter().position(|g| word >= g.0 && word - g.0 < g.1) {
+                        stale.push((slot, offset, k));
+                        break;
+                    }
+                }
+            }
             let names = decode(&d.try_into().unwrap_or([0; 32]));
             let (base, len) = match names {
                 Names::Nothing => continue,
@@ -656,6 +730,14 @@ pub(crate) fn at_loss(va: u64) -> String {
         }
     }
     text.push_str(&format!("; {} slots reach it (heap read in {:.1} s)", reach.len(), began.elapsed().as_secs_f64()));
+    text.push_str(&format!("; {} slots have a word inside what is gone there", stale.len()));
+    for (slot, offset, k) in stale.iter().take(8) {
+        text.push_str(&format!(
+            "; slot {slot} byte {offset}: {} {}",
+            gone[*k].2,
+            crate::descriptor::host::slot_story(*slot)
+        ));
+    }
     for (slot, names) in reach.iter().take(24) {
         let (Names::Texture { base, .. } | Names::Buffer { base, .. }) = *names else { continue };
         let fate = match fate(base) {

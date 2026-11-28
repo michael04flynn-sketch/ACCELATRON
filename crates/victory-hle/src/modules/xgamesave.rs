@@ -1364,6 +1364,28 @@ mod tests {
         assert_eq!(read(&c, Some(vec!["old".into()])).unwrap_err(), BLOB_NOT_FOUND);
     }
 
+    /// A version made before the sums existed (the saves in the folders of earlier builds) reads as it did; the next
+    /// commit writes the sums, the kept blob's too (from the file, as its own version has none).
+    #[test]
+    fn a_version_without_sums_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(keeping(root, 3, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        std::fs::remove_file(blob_files(root, 1).join(SUMS)).unwrap();
+        assert!(sums_of(&blob_files(root, 1)).is_none());
+        assert_eq!(state(root), Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())])));
+
+        assert_eq!(keeping(root, 3, "two", &[("a", Some("new a"))]), S_OK);
+        assert_eq!(sums_of(&blob_files(root, 2)), Some(vec![(5, crc32(b"new a")), (5, crc32(b"old b"))]));
+        assert_eq!(state(root), Some(("two".into(), vec![("a".into(), "new a".into()), ("b".into(), "old b".into())])));
+
+        // and a flipped bit in the new `a` is caught: the version without sums below it answers
+        std::fs::write(blob_files(root, 2).join("0"), b"new A").unwrap();
+        let c = Provider { root: root.into() }.container("Slot");
+        let text: Vec<(String, String)> = read(&c, None).unwrap().into_iter().map(|(n, d)| (n, String::from_utf8(d).unwrap())).collect();
+        assert_eq!(text, [("a".into(), "old a".into()), ("b".into(), "old b".into())]);
+    }
+
     /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
     /// file) is copied into the new version with its exact bytes.
     #[cfg(windows)]
@@ -1745,5 +1767,52 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy_tree(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// The saves a real run left (`REAL_SAVES=<the user's folder under data\<title>\saves\<id>\<config>>`): a copy of
+    /// them is listed and read with this build, then updated and read again. The folder itself is not touched.
+    /// `REAL_SAVES=... cargo test -p victory-hle --lib real_saves -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs REAL_SAVES"]
+    fn real_saves() {
+        let Some(from) = std::env::var_os("REAL_SAVES") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        copy_tree(Path::new(&from), root);
+        let list = containers(root);
+        assert!(!list.is_empty(), "no container found in the copy");
+        for (name, folder) in &list {
+            let c = Provider { root: root.into() }.container(name);
+            let blobs = read(&c, None).unwrap_or_else(|e| panic!("{name}: read refused {e:?}"));
+            let version = current(folder).unwrap().expect("a version");
+            let sums = sums_of(&version.dir).is_some();
+            let listing: Vec<String> = blobs.iter().map(|(n, d)| format!("{n} ({} bytes)", d.len())).collect();
+            println!("{name} [{}] display '{}', sums {sums}: {}", version.dir.file_name().unwrap().to_string_lossy(), version.display, listing.join(", "));
+            // an update on top: the old blobs stay, the version number goes up, the sums are written
+            let again = Update { name: name.clone(), dir: folder.clone(), display: Some(version.display.clone()), changes: vec![("test_only".into(), Some(b"x".to_vec()))] };
+            assert_eq!(again.submit(), S_OK, "{name}: update");
+            let after = read(&c, None).unwrap();
+            assert_eq!(after.len(), blobs.len() + 1, "{name}: one blob more");
+            for (n, d) in &blobs {
+                assert_eq!(after.iter().find(|(m, _)| m == n).map(|(_, x)| x), Some(d), "{name}: {n} unchanged");
+            }
+            let now = current(folder).unwrap().expect("a version");
+            assert!(sums_of(&now.dir).is_some(), "{name}: the new version has sums");
+            println!("   after an update: {} with sums, {} blobs, the old ones unchanged", now.dir.file_name().unwrap().to_string_lossy(), after.len());
+        }
     }
 }

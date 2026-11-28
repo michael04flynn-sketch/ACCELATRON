@@ -28,6 +28,11 @@ param(
     # the title's own memory (about 8 GB of private growth) is not something the host can cut.)
     [double]$MinFreeGB = 23,
     [switch]$Force,
+    # How often the title's ray-tracing and light-probe passes run (VICTORY_RT_TRACE): '4' every 4th frame, '0' never,
+    # empty (the default) every frame as the title asks. On this Arc the six that cost most are about 40 % of the card's
+    # time a frame; every 4th frame gave 6.69 fps against 5.94 in the same world window, never gave 6.66 (docs\intel-arc.md,
+    # 2026-11-28). What the picture loses in play is not known: those runs stayed in the opening sequence.
+    [string]$RtTrace = '',
     # Free commit (RAM + pagefile, GB) below which the run is not started.
     [double]$MinCommitGB = 20,
     # Use title memory in place instead of copying it (VICTORY_INPLACE=1, see below).
@@ -175,6 +180,15 @@ $lowMemory = @{
 # measured on this GPU yet: the line "title memory in place" (every 10 s) says what was placed and
 # what was turned down.
 if (-not $NoFastWide) { $lowMemory['VICTORY_FAST_WIDE'] = '1' }
+# Page mapping (victory-hle xmem.rs): one thread maps the title's pages, not eight, and a run of consecutive pages of a
+# section is shown through one view. Eight threads queue for the process's address-space lock in the kernel (one
+# unmapping 1.2 to 2.4 ms against 0.12 to 0.17 ms with one thread; 583 to 1,323 s of system-call time in a run against 59 to
+# 103 s), and the world's frames over 400 ms were 19 to 37 % of the time against 10 to 11 %. Three runs with it: 5.49, 5.72
+# and 5.94 world frames a second against 5.23, 4.47 and 4.01 with eight threads (docs\intel-arc.md, 2026-11-28).
+# -More @{VICTORY_MAP_THREADS='8'; VICTORY_MAP_RUNS='0'} gives the old way back.
+$lowMemory['VICTORY_MAP_THREADS'] = '1'
+$lowMemory['VICTORY_MAP_RUNS'] = '1'
+if ($RtTrace -ne '') { $lowMemory['VICTORY_RT_TRACE'] = $RtTrace }
 if ($MeshStrict) { $lowMemory['VICTORY_MESH_OUTPUT_STRICT'] = '1' }
 if ($SkipFsr4) {
     $fsr4 = '32aa8384586e0f12,3d147e8190574516,47d8c225abfcb246,528278df1274cb33,55c46e739fa0796a,6a6c7b7fde59134f,80a0178d3a9d8d12,85dea520c893a3d9,8cbd7f5b9ce7530c,8e614708143ef917,8fb5e4aa9c542c3f,ba578b59c8c28a57,c99e30956be0deaf,f46117391dd81461,f5ab5dcf95536794,f7fc6c984427fef3,fdce2a0a9fb1521a,17af85f170e66f30,477b52e73ddeb6f2,8b437ab61d8008fe'
