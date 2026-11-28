@@ -90,7 +90,13 @@ pub fn run(
         let own = std::env::var("VICTORY_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fsr"));
         if let (Some(dir), false) = (cfg.xess_dir.as_deref(), own) {
             match victory_hle::modules::fidelityfx::use_xess_dir(dir) {
-                Ok(()) => println!("upscaler       Intel XeSS ({})", dir.display()),
+                Ok(()) => {
+                    println!("upscaler       Intel XeSS ({})", dir.display());
+                    // The frame generation of the same SDK (`victory_gpu::fg`) reads the folder from here, as
+                    // the settings file's value too is wanted.
+                    // SAFETY: Windows supports setting the environment across threads; no title code has run.
+                    unsafe { std::env::set_var("VICTORY_XESS_DIR", dir) };
+                }
                 Err(why) => println!("upscaler       the title's own (XeSS not used: {why})"),
             }
         }

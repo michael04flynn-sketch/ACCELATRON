@@ -10011,7 +10011,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            crate::fg::before_present();
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::fg::after_present();
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 // The panel is a display aid: a failure in it must not end the run (a panic here
@@ -10059,9 +10061,13 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // XeSS frame generation's swap chain when it is asked for (`fg.rs`), else DXGI's
+            let swap_chain = match crate::fg::proxy(&self.device, &self.queue, hwnd, &desc, &factory) {
+                Some(proxy) => proxy,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

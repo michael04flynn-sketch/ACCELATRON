@@ -35,6 +35,10 @@ const NAME: &CStr = c"4.1.2 (Intel XeSS)";
 const ID: u64 = 0x5845_5353;
 /// The ratio query (FidelityFX SDK, upscale: a quality mode to a scale factor).
 const GET_RATIO: u64 = 0x1_0002;
+/// The jitter queries: how many phases a sequence has, and the offset of one (the title asks for both every
+/// frame to jitter its projection; without the first it divides the frame index by zero: the first XeSS runs).
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+const GET_JITTER_OFFSET: u64 = 0x1_0005;
 
 // XeSS flags (xess.h).
 const HIGH_RES_MV: u32 = 1 << 0;
@@ -115,6 +119,8 @@ static XESS: OnceLock<Xess> = OnceLock::new();
 /// One XeSS context and what it was made for.
 struct Instance {
     handle: *mut c_void,
+    /// The title's depth runs from 1 at the near plane to 0 at the far one.
+    inverted_depth: bool,
 }
 
 /// The quality setting whose scale factor is nearest to `ratio` (largest output over largest input).
@@ -146,6 +152,33 @@ fn init_flags(ffx: u32, reactive: bool) -> u32 {
         flags |= RESPONSIVE_PIXEL_MASK;
     }
     flags
+}
+
+/// The number of jitter phases for these sizes, as FidelityFX's `GetJitterPhaseCount` has it: 8 times the
+/// squared ratio of the sizes, cut to a whole number.
+fn jitter_phase_count(render_width: i32, display_width: i32) -> i32 {
+    if render_width <= 0 || display_width <= 0 {
+        return 8;
+    }
+    let ratio = display_width as f32 / render_width as f32;
+    ((8.0 * ratio * ratio) as i32).max(1)
+}
+
+/// The Halton number of `index` in `base`.
+fn halton(mut index: i32, base: i32) -> f32 {
+    let (mut f, mut result) = (1.0_f32, 0.0_f32);
+    while index > 0 {
+        f /= base as f32;
+        result += f * (index % base) as f32;
+        index /= base;
+    }
+    result
+}
+
+/// The jitter offset of phase `index` of `phase_count` (Halton 2 and 3, centred on the pixel, as FidelityFX's).
+fn jitter_offset(index: i32, phase_count: i32) -> (f32, f32) {
+    let phase = index.rem_euclid(phase_count.max(1)) + 1;
+    (halton(phase, 2) - 0.5, halton(phase, 3) - 0.5)
 }
 
 /// The scale factor of an upscaler quality mode of the FidelityFX API (0 native, 1 quality, 2 balanced,
@@ -238,9 +271,9 @@ unsafe extern "C" fn create(context: *mut *mut c_void, desc: *mut Header, _memor
         tracing::error!(code, "XeSS: could not make a context");
         return PARAMETER;
     }
-    // (The reactive mask is given or not per dispatch; XeSS wants to know now: it is, as FSR's is the
-    // title's reactive-mask texture of every frame.)
-    let flags = init_flags(upscale.flags, true);
+    // No responsive pixel mask: XeSS fails a dispatch that has the flag and no mask (code -4, the first run),
+    // and the title gives none (its dispatch has the reactive mask empty).
+    let flags = init_flags(upscale.flags, false);
     let ratio = upscale.max_output[0] as f32 / upscale.max_render[0] as f32;
     let params = InitParams {
         output: upscale.max_output,
@@ -271,7 +304,7 @@ unsafe extern "C" fn create(context: *mut *mut c_void, desc: *mut Header, _memor
         "XeSS: upscaler context on the host"
     );
     // SAFETY: the title's context slot.
-    unsafe { *context = Box::into_raw(Box::new(Instance { handle })).cast() };
+    unsafe { *context = Box::into_raw(Box::new(Instance { handle, inverted_depth: upscale.flags & FFX_DEPTH_INVERTED != 0 })).cast() };
     OK
 }
 
@@ -336,6 +369,41 @@ unsafe extern "C" fn query(_context: *mut *mut c_void, desc: *mut Header) -> u32
                     _ => PARAMETER,
                 }
             }
+            GET_JITTER_PHASE_COUNT => {
+                // header, render width, display width, then a pointer to the count
+                #[repr(C)]
+                struct Phases {
+                    header: Header,
+                    render_width: i32,
+                    display_width: i32,
+                    out: *mut i32,
+                }
+                let q = &*desc.cast::<Phases>();
+                if q.out.is_null() {
+                    return PARAMETER;
+                }
+                *q.out = jitter_phase_count(q.render_width, q.display_width);
+                OK
+            }
+            GET_JITTER_OFFSET => {
+                // header, index, phase count, then pointers to x and y
+                #[repr(C)]
+                struct Offset {
+                    header: Header,
+                    index: i32,
+                    phase_count: i32,
+                    out_x: *mut f32,
+                    out_y: *mut f32,
+                }
+                let q = &*desc.cast::<Offset>();
+                if q.out_x.is_null() || q.out_y.is_null() {
+                    return PARAMETER;
+                }
+                let (x, y) = jitter_offset(q.index, q.phase_count);
+                *q.out_x = x;
+                *q.out_y = y;
+                OK
+            }
             GET_RENDER_RESOLUTION => {
                 // header, display width and height, quality mode, then pointers to the render width and height
                 #[repr(C)]
@@ -366,7 +434,14 @@ unsafe extern "C" fn query(_context: *mut *mut c_void, desc: *mut Header) -> u32
                 }
                 OK
             }
-            _ => UNKNOWN_TYPE,
+            kind => {
+                // (the first few, so that a query the title makes and this does not answer shows)
+                static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    tracing::warn!(kind = format_args!("{kind:#x}"), "XeSS provider: a query it does not answer");
+                }
+                UNKNOWN_TYPE
+            }
         }
     }
 }
@@ -380,13 +455,13 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             return PARAMETER;
         }
         let d = desc.cast::<DispatchUpscale>().read();
-        let [color, depth, velocity, _exposure, reactive, _transparency, output] = d.resources.map(|r| r.resource);
+        let [color, depth, velocity, _exposure, _reactive, _transparency, output] = d.resources.map(|r| r.resource);
         let params = ExecuteParams {
             color,
             velocity,
             depth,
             exposure_scale_texture: null_mut(),
-            responsive_mask: reactive,
+            responsive_mask: null_mut(),
             output,
             jitter: d.jitter,
             exposure_scale: 1.0,
@@ -403,10 +478,35 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         };
         let _ = (x.velocity_scale)((*ptr).handle, d.motion_scale[0], d.motion_scale[1]);
         let code = (x.execute)((*ptr).handle, d.list, &params);
+        if code >= 0 {
+            // Frame generation (`victory_gpu::fg`) gets the frame's depth, motion vectors and camera from the same
+            // call. The camera: the field of view, near and far planes the dispatch carries (settings 5 to 7, as
+            // floats); the view matrix is not in it (identity: the vectors hold the camera's own motion).
+            let [near, far, fov] = [5, 6, 7].map(|i| f32::from_bits(d.settings[i]));
+            let aspect = d.render_size[0] as f32 / d.render_size[1].max(1) as f32;
+            let mut view = [0.0_f32; 16];
+            for i in 0..4 {
+                view[i * 5] = 1.0;
+            }
+            victory_gpu::fg::tag_frame(
+                d.list,
+                depth,
+                velocity,
+                &victory_gpu::fg::Constants {
+                    view,
+                    projection: victory_gpu::fg::projection(fov, aspect, near, far, (*ptr).inverted_depth),
+                    jitter: d.jitter,
+                    motion_scale: d.motion_scale,
+                    reset_history: u32::from(d.settings[4] != 0),
+                    frame_render_time: 0.0,
+                },
+            );
+        }
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             tracing::info!(code, render = ?d.render_size, upscale = ?d.upscale_size, jitter = ?d.jitter, motion_scale = ?d.motion_scale,
-                reset = d.settings[4], "XeSS: first upscaling recorded");
+                reset = d.settings[4], near = f32::from_bits(d.settings[5]), far = f32::from_bits(d.settings[6]), fov = f32::from_bits(d.settings[7]),
+                "XeSS: first upscaling recorded");
         });
         if code < 0 {
             static FAILED: std::sync::Once = std::sync::Once::new();
@@ -441,6 +541,20 @@ mod tests {
         let f = init_flags(FFX_HDR | FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTER_CANCELLATION | FFX_DEPTH_INVERTED, true);
         assert_eq!(f & (LDR_INPUT_COLOR | JITTERED_MV), 0);
         assert_ne!(f & (HIGH_RES_MV | INVERTED_DEPTH | RESPONSIVE_PIXEL_MASK | ENABLE_AUTOEXPOSURE), 0);
+    }
+
+    #[test]
+    fn the_jitter_sequence_matches_fidelityfxs() {
+        // 1280 to 1920: 8 * 2.25 = 18 phases; the first offsets of Halton 2 and 3 centred on the pixel
+        assert_eq!(jitter_phase_count(1280, 1920), 18);
+        assert_eq!(jitter_phase_count(1920, 1920), 8);
+        assert_eq!(jitter_phase_count(0, 1920), 8);
+        let (x, y) = jitter_offset(0, 18);
+        assert!((x - 0.0).abs() < 1e-6 && (y - (1.0 / 3.0 - 0.5)).abs() < 1e-6);
+        let (x, y) = jitter_offset(1, 18);
+        assert!((x - (0.25 - 0.5)).abs() < 1e-6 && (y - (2.0 / 3.0 - 0.5)).abs() < 1e-6);
+        // a phase past the count wraps
+        assert_eq!(jitter_offset(18, 18), jitter_offset(0, 18));
     }
 
     #[test]
