@@ -90,6 +90,12 @@ $experiments = [ordered]@{
     'profile'        = @{ MeshTest = ''; More = @{ VICTORY_PROFILE = '300,360,10,{logs}\profile-world.txt' } }
     # Intel XeSS super resolution as the upscaler of the title's FidelityFX calls (set XESS_DIR to the SDK's bin folder)
     'xess'           = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}' } }
+    # The texture size cap on this GPU: unset, the host caps a texture made while the card is at 97 % of its budget
+    # (always, here) at 256 pixels; these set it outright, with XeSS (XESS_DIR) as the upscaler
+    # XeSS super resolution without frame generation (the plain swap chain)
+    'xess-nofg'      = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_FRAMEGEN = '0' } }
+    'xess-tex512'    = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '512' } }
+    'xess-tex1024'   = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}'; VICTORY_TEXTURE_MAX = '1024' } }
     'bvh'            = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1' } }
     'bvh-quarantine' = @{ MeshTest = ''; More = @{ VICTORY_BVH_BUILDER = '1'; VICTORY_BVH_QUARANTINE = '1' } }
     # nothing is ever let go (host copies of title buffers and textures stay): if the hang goes, a view in

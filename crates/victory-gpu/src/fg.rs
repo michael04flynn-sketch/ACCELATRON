@@ -12,7 +12,7 @@
 //! present will carry. With no upscaler call in a frame (a menu, a cut) the frame is presented as it is.
 //!
 //! `VICTORY_FRAMEGEN=0` keeps the plain swap chain. `VICTORY_FRAMEGEN_FRAMES=<n>` is the most interpolated
-//! frames between two real ones (default 1: twice the frames; 3: four times). The UI is interpolated with the
+//! frames between two real ones (default 3, the most this hardware supports: four times the frames; 1: twice). The UI is interpolated with the
 //! picture (no HUD texture is given).
 //!
 //! Frame generation shows more frames of the ones the title computes, with the delay of the computed rate: it
@@ -250,7 +250,7 @@ pub(crate) fn proxy(
                 xell_state = Some(Xell { context, add_marker });
             }
         }
-        let frames = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=3).contains(n)).unwrap_or(1);
+        let frames = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=3).contains(n)).unwrap_or(3);
         let params = InitParams {
             application_swap_chain: std::ptr::null_mut(),
             // (the title's upscaler call has inverted depth and vectors that still hold the jitter: `xess.rs`)

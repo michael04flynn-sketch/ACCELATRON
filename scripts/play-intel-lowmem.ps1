@@ -118,7 +118,10 @@ param(
 
 $profiles = @{
     Lean     = @{ CardBuffersMB = 128;  TextureCapMB = 2048; RoomPercent = 70; ReserveMB = 4096 }
-    Balanced = @{ CardBuffersMB = 512;  TextureCapMB = 0;    RoomPercent = 85; ReserveMB = 3072 }
+    # (Balanced: 88 % of the card's budget for textures, up from 85: a little more room for them)
+    # (Balanced: RAM kept free 2,560 MB, down from 3,072: the texture pool's blocks are half the size now
+    # (VICTORY_POOL_BLOCK_MB, 32) and give memory back sooner, which is what the 512 MB goes to textures with)
+    Balanced = @{ CardBuffersMB = 512;  TextureCapMB = 0;    RoomPercent = 88; ReserveMB = 2560 }
     Fast     = @{ CardBuffersMB = 1024; TextureCapMB = 0;    RoomPercent = 92; ReserveMB = 2560 }
 }
 foreach ($name in 'CardBuffersMB', 'TextureCapMB', 'RoomPercent', 'ReserveMB') {
@@ -178,6 +181,14 @@ if ($MeshTest) {
     # (The host's own default on an Intel adapter, said here because the picture shows it: the world's
     # meshes are missing. 26 of 27 runs that drew them stopped the card; 3 of 3 that did not, ran on.)
     Write-Host 'Mesh draws are skipped on this Intel GPU (they stop it within a minute or two of the world: docs\intel-arc.md). -MeshTest off draws them anyway.'
+}
+if (-not $NoLog) {
+    # What the title reads from the game's files (the streaming log: file, offset, bytes of every request): the next
+    # preload (scripts\preload-intel.ps1, textures) reads those ranges ahead so that they come from the PC's file cache.
+    $readsDir = if ($LogDir) { $LogDir } else { Join-Path (Join-Path $PSScriptRoot '..') 'logs' }
+    New-Item -ItemType Directory -Force -Path $readsDir | Out-Null
+    $lowMemory['VICTORY_DSTORAGE_LOG'] = Join-Path (Resolve-Path $readsDir).Path ('reads-{0:yyyyMMdd-HHmmss}.tsv' -f (Get-Date))
+    Get-ChildItem $readsDir -Filter 'reads-*.tsv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 5 | Remove-Item -ErrorAction SilentlyContinue
 }
 if ($Capture) {
     $frames = Join-Path (Join-Path $PSScriptRoot '..') ("logs\frames-{0:yyyyMMdd-HHmmss}" -f (Get-Date))

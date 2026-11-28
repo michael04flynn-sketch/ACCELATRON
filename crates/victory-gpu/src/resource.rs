@@ -1297,7 +1297,7 @@ fn video_memory_percent() -> u64 {
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
 /// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
+/// of the VRAM budget and 256 from 97 % (512 on a GPU that shares the PC's memory), after `VIctory-vitesse` 7ada43b6).
 /// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
@@ -1313,6 +1313,10 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     let max = set.unwrap_or_else(|| match video_memory_percent() {
         0..92 => 1024,
         92..97 => 512,
+        // (On a GPU that shares the PC's memory the budget is what the process uses plus the free RAM less a reserve,
+        // so in the world it stands at 100 % all the time and every texture made then came out 256 pixels at most:
+        // grainy. 512 there; the room test still decides how many are made.)
+        _ if crate::residency::uma() => 512,
         _ => 256,
     });
     let mut skip = 0u32;

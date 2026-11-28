@@ -15,7 +15,9 @@
 #   -Ambient <x>     the light stand-in's share of its estimate: 1, 0.8; 'off' (default) is the title's own light
 #   -NoTwin          do not draw the meshes at all (the old, stable-but-empty mode)
 #   -NoXess          the title's own upscaler even if setup was given -XessDir (Intel XeSS)
-#   -NoRayTracing    do not run the console's ray-tracing structure builder (VICTORY_BVH_BUILDER=0)
+#   -RayTracing <l>  the console's ray-tracing structure builder: low (default: one frame in 4), medium (1 in 2), high
+#                    (every frame), off. It rests anyway while free RAM is under 1.5 GB.
+#   -FrameGen <f>    XeSS frame generation (needs -XessDir at setup): max (default: 3 interpolated frames, 4x), 2x, off
 #   -NoPreload       do not check the preload
 #   -Capture         also save frames of the run as PNG files in logs\frames-<time>\
 #   -MinFreeGB <n>   free RAM under which the game is not started (default 16)
@@ -29,7 +31,8 @@ param(
     [string]$Ambient = 'off',
     [switch]$NoTwin,
     [switch]$NoXess,
-    [switch]$NoRayTracing,
+    [string]$RayTracing = 'low',
+    [string]$FrameGen = 'max',
     [switch]$NoPreload,
     [switch]$Capture,
     [double]$MinFreeGB = 16,
@@ -58,7 +61,12 @@ if (-not $NoPreload) {
 $settings = @{}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 if ($NoTwin) { $settings['VICTORY_MESH_TWIN'] = '0' }
-if ($NoRayTracing) { $settings['VICTORY_BVH_BUILDER'] = '0' }
+if ($RayTracing -eq 'off') { $settings['VICTORY_BVH_BUILDER'] = '0' } elseif (-not $settings.ContainsKey('VICTORY_RT_LEVEL')) { $settings['VICTORY_RT_LEVEL'] = $RayTracing }
+switch ($FrameGen) {
+    'off' { $settings['VICTORY_FRAMEGEN'] = '0' }
+    '2x'  { $settings['VICTORY_FRAMEGEN_FRAMES'] = '1' }
+    default { $settings['VICTORY_FRAMEGEN_FRAMES'] = '3' }
+}
 if ($cfg -and $cfg.xess -and -not $NoXess -and -not $settings.ContainsKey('VICTORY_XESS_DIR')) {
     if (Test-Path (Join-Path $cfg.xess 'libxess.dll')) { $settings['VICTORY_XESS_DIR'] = $cfg.xess } else { Write-Host "XeSS folder $($cfg.xess) is gone; using the title's own upscaler." -ForegroundColor Yellow }
 }

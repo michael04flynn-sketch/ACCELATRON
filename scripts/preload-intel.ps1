@@ -9,7 +9,11 @@
 #                 that hangs costs one pipeline. On an Intel GPU this includes the compute twin of each
 #                 mesh program and the pipeline that draws it (the meshes of the world), and the lighting
 #                 passes (the screen probes and the rest), which are among the pipelines the game draws with.
-#   3. FILES      the game's small archives and executable read once, so that a cold start (after a
+#   3. TEXTURES   the ranges of the game's files that the last run read (its streaming log, `reads-*.tsv`, which the
+#                 launcher records: the textures, models and world data it asked for first), read ahead into the PC's
+#                 file cache, up to -TextureGB (default 4), so that the title's streaming reads come from memory.
+#                 (The textures themselves are made on the card while the game runs; this is their source data.)
+#   4. FILES      the game's small archives and executable read once, so that a cold start (after a
 #                 reboot) does not read them from the disk while the game waits (the PC keeps them as cache
 #                 that it gives back when the game wants the memory).
 #
@@ -34,6 +38,9 @@ param(
     [switch]$SkipShaders,
     [switch]$SkipPipelines,
     [switch]$SkipFiles,
+    [switch]$SkipTextures,
+    # Most gigabytes of the last run's reads to prefetch.
+    [double]$TextureGB = 4,
     # Run the Intel launcher when done (it is given -Exe and nothing else).
     [switch]$Play,
     # Free RAM the pipeline compilers need to start (they are about 6 x 1.5 GB).
@@ -154,7 +161,76 @@ else {
     if ($code -eq 0) { Mark 'pipelines' } else { $failed += 'pipelines' }
 }
 
-# --- 3. files ---------------------------------------------------------------------------------------
+# --- 3. textures: what the last run read from the game's files ------------------------------------------
+if ($SkipTextures) { Say "`n== textures: skipped (-SkipTextures)" }
+else {
+    Say ''
+    Say '== textures: the ranges the last run read, read ahead into the PC''s file cache'
+    $trace = Get-ChildItem $LogDir -Filter 'reads-*.tsv' -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+    if (-not $trace -or $trace.Length -lt 100KB) {
+        Say '   no reads log of an earlier run yet (the launcher records one each run): nothing to read ahead the first time'
+    } else {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $paths = @{}
+        $wanted = New-Object System.Collections.Generic.List[object]
+        $planned = 0.0
+        $cap = $TextureGB * 1GB
+        foreach ($line in [IO.File]::ReadLines($trace.FullName)) {
+            if ($line.Length -lt 3) { continue }
+            if ($line[0] -eq 'F' -and $line[1] -eq "`t") {
+                $f = $line.Split("`t")
+                if ($f.Count -ge 3) {
+                    $rel = $f[2] -replace '^[A-Za-z]:\\', ''
+                    $paths[$f[1]] = Join-Path $gameDir $rel
+                }
+            } elseif ($line[0] -eq 'R' -and $line[1] -eq "`t") {
+                $f = $line.Split("`t")
+                if ($f.Count -lt 8) { continue }
+                $file = $paths[$f[3]]
+                if (-not $file) { continue }
+                $bytes = [double]$f[5]
+                if ($bytes -lt 4096) { continue }
+                if ($planned + $bytes -gt $cap) { break }
+                $planned += $bytes
+                $wanted.Add([pscustomobject]@{ File = $file; Offset = [double]$f[4]; Length = $bytes })
+            }
+        }
+        # by file and offset, neighbours (within 256 KB) joined, then read in that order
+        $groups = $wanted | Group-Object File
+        $buffer = New-Object byte[] (4MB)
+        $read = 0.0; $files = 0
+        foreach ($g in $groups) {
+            if (-not (Test-Path $g.Name)) { continue }
+            $ranges = $g.Group | Sort-Object Offset
+            $fs = New-Object IO.FileStream($g.Name, 'Open', 'Read', 'ReadWrite', 1MB, 'SequentialScan')
+            try {
+                $start = -1.0; $end = -1.0
+                $flush = {
+                    if ($start -ge 0) {
+                        [void]$fs.Seek([long]$start, 'Begin')
+                        $left = [long]($end - $start)
+                        while ($left -gt 0) {
+                            $n = $fs.Read($buffer, 0, [int][math]::Min($left, $buffer.Length))
+                            if ($n -le 0) { break }
+                            $left -= $n; $script:read += $n
+                        }
+                    }
+                }
+                foreach ($r in $ranges) {
+                    if ($start -lt 0) { $start = $r.Offset; $end = $r.Offset + $r.Length }
+                    elseif ($r.Offset -le $end + 256KB) { $end = [math]::Max($end, $r.Offset + $r.Length) }
+                    else { & $flush; $start = $r.Offset; $end = $r.Offset + $r.Length }
+                }
+                & $flush
+            } finally { $fs.Dispose() }
+            $files++
+        }
+        $clock.Stop()
+        Say ('   {0}: {1:N0} requests of the last run, {2:N2} GB read ahead from {3} files in {4:N1} s' -f $trace.Name, $wanted.Count, ($read / 1GB), $files, $clock.Elapsed.TotalSeconds)
+    }
+}
+
+# --- 4. files ---------------------------------------------------------------------------------------
 if ($SkipFiles) { Say "`n== files: skipped (-SkipFiles)" }
 else {
     Say ''

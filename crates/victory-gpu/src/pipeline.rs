@@ -447,6 +447,19 @@ fn builder_allowed(value: Option<&str>, intel: bool) -> bool {
     }
 }
 
+/// How often the builder runs, as one frame in this many (`VICTORY_RT_LEVEL`): `high` every frame, `medium` one in 2,
+/// `low` (the default) one in 4, a number the same. The frames between keep the structures of the last one: the title's
+/// ray queries read slightly old geometry (moving things lag) for a quarter of the builder's cost and memory traffic.
+#[cfg(any(windows, test))]
+fn builder_every(value: Option<&str>) -> u64 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("high" | "max") => 1,
+        Some("medium" | "mid") => 2,
+        Some("low") | None => 4,
+        Some(n) => n.parse::<u64>().ok().filter(|&n| n >= 1).unwrap_or(4),
+    }
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
@@ -473,6 +486,12 @@ pub(crate) fn builder_runs() -> bool {
             SAID.store(now + 10_000, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(free_mb = free >> 20, floor_mb = floor >> 20, "the ray-tracing structure builder rests: the PC is short of free RAM");
         }
+        return false;
+    }
+    // The level: one frame in so many (all of a frame's stages, or none).
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| builder_every(std::env::var("VICTORY_RT_LEVEL").ok().as_deref()));
+    if every > 1 && !crate::frame::current().is_multiple_of(every) {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1062,6 +1081,17 @@ mod tests {
 #[cfg(test)]
 mod builder_default_tests {
     use super::builder_allowed;
+
+    #[test]
+    fn the_ray_tracing_level_is_one_frame_in_so_many() {
+        assert_eq!(super::builder_every(None), 4);
+        assert_eq!(super::builder_every(Some("low")), 4);
+        assert_eq!(super::builder_every(Some("Medium")), 2);
+        assert_eq!(super::builder_every(Some("high")), 1);
+        assert_eq!(super::builder_every(Some("3")), 3);
+        assert_eq!(super::builder_every(Some("0")), 4);
+        assert_eq!(super::builder_every(Some("nonsense")), 4);
+    }
 
     #[test]
     fn the_structure_builder_runs_by_default_on_intel_only() {
