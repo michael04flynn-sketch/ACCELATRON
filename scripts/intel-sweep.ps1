@@ -88,6 +88,19 @@ $experiments = [ordered]@{
     # 10 ms between second 300 and 360 of the run (the world starts 50 to 280 s in: run with -Seconds 380),
     # counted into logs\profile-world.txt ({logs} stands for the logs folder).
     'profile'        = @{ MeshTest = ''; More = @{ VICTORY_PROFILE = '300,360,10,{logs}\profile-world.txt' } }
+    # Where the card's time goes, by pipeline (diagnostics build): each list is timed on its own and the commands noted
+    # (VICTORY_D3D12_DRED=1), the log's `the card's time by command (timing run)` lines name the costliest pipelines.
+    'gputime'        = @{ More = @{ VICTORY_GPU_TIMING = '1'; VICTORY_D3D12_DRED = '1' } }
+    # The runtime switches of real69xaros/victory-lowend-guide and vix0e0e/VIctory-LITE (measured on 4 GB NVIDIA cards, 16 GB RAM) that
+    # exist here and are off: the CPU side (lists recorded on threads of ours, submissions prepared on one), the copy-back and relay
+    # copies, and the barriers and indirect batches; and the card's clocks kept up. On the Arc B390 none moved the median (2026-11-29).
+    'lowend-cpu'     = @{ More = @{ VICTORY_THIN = '1'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_JOIN_PARTS = '8' } }
+    'lowend-copy'    = @{ More = @{ VICTORY_WIDE_MERGE = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_CARD_STEPS = '2' } }
+    'lowend-gpu'     = @{ More = @{ VICTORY_JOIN_BARRIERS = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_WINDOW = '1' } }
+    'awake'          = @{ More = @{ VICTORY_CARD_AWAKE = '1' } }
+    # The one compute dispatch that took 11.3 ms of the card a frame in the timing run of 2026-11-29 (a title shader of an archive
+    # `victory shader-info` does not read, DXIL 18,040 bytes): what does the picture lose without it? (202 ms median against 210.)
+    'skip8e61'       = @{ SkipPipelines = '8e614708143ef917' }
     # Intel XeSS super resolution as the upscaler of the title's FidelityFX calls (set XESS_DIR to the SDK's bin folder)
     'xess'           = @{ MeshTest = ''; More = @{ VICTORY_XESS_DIR = '{xess}' } }
     # The texture size cap on this GPU: unset, the host caps a texture made while the card is at 97 % of its budget

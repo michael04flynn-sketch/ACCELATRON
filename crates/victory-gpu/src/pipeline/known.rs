@@ -257,6 +257,9 @@ pub fn fingerprint() -> String {
     // (After the host: whether mesh programs run as twins depends on the adapter.) The twins and
     // their drawing pipelines are made with the others, so a change in it makes the old ones stale.
     h.update(&[u8::from(crate::twin::on())]);
+    // (Pipelines made with the static samplers in the list's order are not the
+    // ones made as met.)
+    h.update(&super::samplers::scheme());
     h.finalize().to_hex()[..16].to_owned()
 }
 

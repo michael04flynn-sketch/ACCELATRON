@@ -59,6 +59,8 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    // (The list of static samplers lies beside it.)
+    super::samplers::use_folder(dir.clone());
     let _ = DIR.set(dir);
 }
 
@@ -72,6 +74,13 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Why the library did not serve a pipeline, since the start: loads the host
+/// refused as a description that differs (`E_INVALIDARG`), loads of a name it
+/// does not hold (`DXGI_ERROR_NOT_FOUND`), other refused loads, and stores of
+/// a pipeline it refused (a name already held with another description).
+/// Told in the line of a save. Of 3,570 pipelines of a run on the Arc B390,
+/// 1,866 were made afresh and the library's file grew by 8 MB.
+pub(crate) static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -258,6 +267,10 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The name of the list of static samplers the process follows, when the
+    /// pipeline this thread makes has static samplers and is kept in the
+    /// library by that list ([`ordered_kept`]): part of its name there.
+    static ORDERED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The pipelines this thread makes while the guard lives have static
@@ -282,19 +295,46 @@ thread_local! {
 /// shortcut: they are compiled every run (the driver's own cache on disk
 /// makes that quick); a fixed order of static samplers made before any
 /// pipeline would let the library keep them again.
+///
+/// Kept by the list: a process that made every static sampler in the order of
+/// the cache's list (`super::samplers`, from VIctory-NV) has each one at the
+/// place of its line in the driver's table, whichever pipeline asked first,
+/// so a pipeline stored under that list keeps its samplers when it is loaded
+/// by another process. Such pipelines are loaded and stored (named with the
+/// list's name, [`ordered_kept`]); a process that did not follow the list
+/// still makes them itself.
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+    let old_way = static_samplers_kept();
+    let by_order = (samplers && !old_way && ordered_kept()).then(super::samplers::ordered).flatten();
+    let past = samplers && !old_way && by_order.is_none();
+    StaticSamplers(STATIC_SAMPLERS.replace(past), ORDERED.replace(by_order))
 }
 
 /// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+/// have static samplers, or are kept there by the list of them
+/// ([`with_static_samplers`]); the settings before it come back when it is
+/// dropped.
+pub(crate) struct StaticSamplers(bool, Option<String>);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
+        ORDERED.replace(self.1.take());
     }
+}
+
+/// Whether pipelines with static samplers are loaded from and stored in the
+/// library while the process follows the cache's list of them (on by
+/// default; `VICTORY_LIBRARY_ORDERED_SAMPLERS=0`: made in every run, as
+/// before). A run on the Intel Arc B390 made 1,866 of its 3,570 pipelines
+/// itself, all of those with static samplers: the driver keeps compiled
+/// pipelines in one file of 512 MiB per program (here exactly full), which
+/// 5,000 pipelines and the cache's other translations overflow, and each
+/// of those compiles took up to 21 s: 500 ms a frame (the wait budget) for the
+/// first minutes of the world.
+fn ordered_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_ORDERED_SAMPLERS").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
@@ -573,6 +613,9 @@ pub(crate) fn pipeline(
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         create()
     };
+    // (Kept by the list of static samplers: named with the list's name.)
+    let by_order = ORDERED.with(|o| o.borrow().clone()).map(|list| format!("{name}.s{list}"));
+    let name = by_order.as_deref().unwrap_or(name);
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
@@ -601,6 +644,14 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    // (E_INVALIDARG: 0x80070057, the host's answer to a load whose description
+    // differs from the stored one; DXGI_ERROR_NOT_FOUND: 0x887A0002.)
+    REFUSED[match refused.code().0 as u32 {
+        0x8007_0057 => 0,
+        0x887A_0002 => 1,
+        _ => 2,
+    }]
+    .fetch_add(1, Ordering::Relaxed);
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
@@ -621,8 +672,16 @@ pub(crate) fn pipeline(
     storing.next("pipeline: store a PSO in the driver library");
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    match unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            // The first refusals are told, with the load's reason beside.
+            if REFUSED[3].fetch_add(1, Ordering::Relaxed) < 3 {
+                tracing::info!(name, load = %refused, store = %e, "the host pipeline library refused to store a pipeline");
+            }
+        }
     }
     Ok(pso)
 }
@@ -704,6 +763,10 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            load_differs = REFUSED[0].load(Ordering::Relaxed),
+            load_not_found = REFUSED[1].load(Ordering::Relaxed),
+            load_other = REFUSED[2].load(Ordering::Relaxed),
+            store_refused = REFUSED[3].load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),

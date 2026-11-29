@@ -616,6 +616,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Its static samplers made first in the order every process makes
+        // them, so that a pipeline loaded from the library or the driver's
+        // cache has them where it was made (`super::samplers`).
+        super::samplers::know(&host.device, &samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -623,8 +627,8 @@ impl HostPipeline {
                 return None;
             }
         };
-        // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
+        // Not from the library if it has static samplers, unless the process
+        // made them in the list's order (`library::with_static_samplers`).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(

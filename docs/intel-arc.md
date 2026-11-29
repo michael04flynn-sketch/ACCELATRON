@@ -1280,6 +1280,92 @@ page table are the places the port touches), take the pool size from the pages t
 `insight textures: viewmap` line says), and measure the per-frame cost of the picked-slot clamp in the translated shaders
 (`view_pick_limit`) before anything is made a default.
 
+## Why every run was slow on 2026-11-29: pipelines with static samplers were compiled in every run
+
+**Symptom.** Median world frame 583-623 ms (runs of the pre-port `main`, the port with the view map off, and the port with it
+on), against 140-205 ms on 2026-11-28 with the same code. The log's recording line said `500.4 ms waiting for pipelines` a
+frame (the era of 172 ms: `0.0 ms`), the frame line `dropped 339 without a host pipeline (743 being made)`, and the
+pipeline library's line `made=1866 loaded=1705` of some 3,570 pipelines a run. A second run of the same build did not get
+faster, and the library's file grew by only 8 MB between them.
+
+**Not the cause.** The view map (a port of VIctory-NV's on a local branch, not in `main`: run with the map off it was as slow),
+that port itself (the pre-port `main`, built in another worktree, was as slow), the card (the same parts of the frame as in the fast era: CPU prepare 36-60 ms, card 60-150 ms,
+copy-back 60-110 ms).
+
+**Cause.** `library::with_static_samplers` keeps the pipelines that have static samplers out of the pipeline library, made
+in every run, "the driver's own cache on disk makes that quick". That rule came from NVIDIA's driver, which keeps static
+samplers in a table of its own and puts their places in it into a compiled pipeline (VIctory-NVIDIA's measurement: a
+pipeline stored in one process and loaded in another read a 3D table through the wrong sampler). On this card 1,866 of
+the run's 3,570 pipelines have static samplers. The Intel driver keeps compiled pipelines in one file of 512 MiB per
+program (`<user profile>\AppData\LocalLow\Intel\ShaderCache\<one file per program>`: the game's was
+536,869,928 bytes, full, on 2026-11-29), and 5,000
+pipelines of 170 KB each and the translations of the experiments of 2026-11-28 do not fit. So most of the ones with
+static samplers were compiled afresh in every run, 1,133 of them recorded as slow (`slow-pipelines.txt`: 69 over 10 s,
+217 over 5 s, the slowest 21.7 s). The host waits for a pipeline it needs up to `VICTORY_PIPELINE_WAIT_MS` (500) a
+frame, and with some 740 queued behind six workers it used all of it in every frame of the first minutes of the world.
+`victory warm --used` only filled the driver's file, which was full, so it said "0 to make" and changed nothing.
+
+**What was measured to find it.** Counters in the library's save line (`load_differs`, `load_not_found`, `load_other`,
+`store_refused`): 9 refused loads and no refused stores in a whole run, so the library works for what it is allowed to hold
+and the 1,866 were not refusals; they never reached it (`MADE` counts a pipeline made past the library as well).
+
+**Fix.** VIctory-NV's fixed order of static samplers (`pipeline/samplers.rs`, from its `merge-nv` tree, with its four
+tests): every process makes the samplers of a list kept beside the library (`static-samplers.txt`) in the list's order
+right after its device is made, and a sampler new to the list is added at its end. A sampler's place in the driver's table
+is then its line in the list, in every process, whichever pipeline asks first, so a pipeline stored under the list's name
+keeps its samplers when another process loads it. The pipelines with static samplers are now loaded from and stored in the
+library (named `<name>.s<list>`); `VICTORY_LIBRARY_ORDERED_SAMPLERS=0` makes them in every run again, and
+`VICTORY_SAMPLER_ORDER=0` does not use the list. (VIctory-NV has the library part off by default, for lack of a game check
+of `PS_CompositeNMB`; here it is on, since the file of the driver is full.) The fingerprint of the known pipelines takes the
+list's name in, so `victory warm` starts again once.
+
+| run (same build, same scene) | median frame | made / loaded | waiting for pipelines |
+|---|---|---|---|
+| before, three runs | 583, 600, 623 ms | about 1,850 made | 500 ms a frame |
+| 1 after: stores them | 218 ms | 1,939 made, 2,105 loaded | 0.0 ms in the late frames |
+| 2 after: loads them | **212 ms** | **35 made, 4,057 loaded**, none being made | 0.0 ms |
+
+The same two steps on the clean `intel-pipeline-samplers` branch (the old translations, so the library did not hold them):
+a first run of 556 ms median (1,358 made and stored, the library's file 1.126 to 1.43 GB), a second that loaded them
+(140 made, 3,873 loaded, 0.0 ms waiting, 130-215 ms frames) and ended at 151 s in a device removal: `page fault ... inside
+freed ["list scratch (type 34)", ... "indirect ba..."]`, the fault of the section "Six stops on a GPU page fault", not
+touched by this change (one run in about twelve that day; the earlier long runs had it at 114 s and 313 s).
+
+The library's file grew from 711 MB to 1.126 GB. The world still begins 50-60 s into a run (the front end, not the pipelines).
+
+**Not checked.** Whether a pipeline loaded with the list's places samples exactly as one made in the run: the world frames
+of run 2 show smooth gradients and no posterization, but the scene of a frame number differs between runs, so no frame was
+compared pixel by pixel. A frame of the opening cutscene from a run with `VICTORY_LIBRARY_ORDERED_SAMPLERS=0` and one
+with the library, at the same shot, would settle it.
+
+**Where the card's time goes now** (`intel-sweep.ps1 -Only gputime`: `VICTORY_GPU_TIMING=1`, `VICTORY_D3D12_DRED=1`; lists
+are timed on their own, so the sums are shares, not a cost alone): 168 ms a frame in 1,293 kinds of command, spread thin:
+compute dispatches 70 ms, mesh draws (the twins) 68 ms, indirect 22 ms. The heaviest are people: `MS_VS_PedTransformPreSkinD`
+with `PS_DeferredPedTexturedNC` 15.7 ms (157 draws), `CS_PedStandardSkinning_8` 4.8 ms, the hair strands
+(`smh_gen_*:CS_InterpolateStrands`, `smh_sim_1:CS_SolvePerVertConstraint`) 5.4 ms and `compute_graph_ops:CS_MatMul*` 7.8 ms
+(about a quarter of the card in a cutscene of faces); then one title dispatch of 11.3 ms (DXIL hash `8e614708143ef917`, one
+a frame, 12.7 ms at its longest, 18,040 bytes, no samplers; it is in none of the archives `victory shader-info` reads, which
+skips the 16 files over 2 GB, so its name is not known) and 2.4 ms for `6a6c7b7fde59134f`.
+
+**The switch sets of the two low-end repositories did nothing here.** The runtime switches of
+real69xaros/victory-lowend-guide and vix0e0e/VIctory-LITE (measured on 4 GB NVIDIA cards) that exist in this tree and are
+off (`intel-sweep.ps1 -Only base,lowend-cpu,lowend-copy,lowend-gpu`, 90 s of world each, library warm): `base` 210 ms median,
+`lowend-cpu` (`VICTORY_THIN`, `ASYNC_SUBMIT`, `JOIN_PARTS=8`) 218, `lowend-copy` (`WIDE_MERGE`, `RELAY_COPY`, `JOIN_COPIES`,
+`CARD_REHASH_RUNS`, `CARD_STEPS=2`) 211, `lowend-gpu` (`JOIN_BARRIERS`, `INDIRECT_BATCH=2`, `INDIRECT_WINDOW`) 212: all
+survived, none different from noise. The world frame here is held by the card (89-92 % busy, 130-155 ms of the 200), those
+switches take CPU time off. What those repositories have that this tree lacks (`VICTORY_TEXTURE_DROP_MIPS`,
+`VICTORY_PLACED_NORMAL`, the memory trims of `Play-4GB-VRAM.cmd`) is about memory, which the Arc's frame does not wait on
+(the texture cap `VICTORY_TEXTURE_MAX` already stands at 512 on a card that shares the PC's memory).
+
+**Skipping the 11 ms dispatch** (`-Only skip8e61`, i.e. `-SkipPipelines 8e614708143ef917`): median 202 ms against 210, the
+card's part of a frame 132-154 ms against 140-155; the opening cutscene's prison-window shot looked the same in the captured
+frames (lit hair and top, the window, the same colours). What the pass does is not known, so it is not skipped by default:
+a scene that needs it (water, fog, the world outdoors) was not looked at.
+
+**Trap.** A comparison of builds is only worth anything if the library and the driver's file are in the same state: run
+each build twice and take the second. (`scripts\preload-intel.ps1` removes every `VICTORY_*` variable but the path ones, so a
+translation switch set in the shell does not reach it: warm with the switch in the script, not the shell.)
+
 ## Not known yet
 
 - **What the card stops on.** Not the output counts (3 of 3 runs, unperturbed) and not one program. Probably not the mesh
